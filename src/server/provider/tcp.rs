@@ -1,7 +1,10 @@
 use std::{net::SocketAddr, task::Poll};
 
 #[cfg(feature = "ssl")]
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+
+#[cfg(feature = "ssl")]
+use tokio::{task::JoinSet, time::timeout};
 
 use anyhow::{Result, anyhow};
 use tokio::{
@@ -108,11 +111,17 @@ impl ProviderStream for MaybeSslStream {
     }
 }
 
+// Bounds how long a client may hold a connection before finishing the handshake.
+#[cfg(feature = "ssl")]
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct TcpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     #[cfg(feature = "ssl")]
     acceptor: Option<TlsAcceptor>,
+    #[cfg(feature = "ssl")]
+    handshakes: JoinSet<Option<(TlsStream<TcpStream>, SocketAddr)>>,
 }
 
 impl ProviderServer for TcpServer {
@@ -142,32 +151,61 @@ impl ProviderServer for TcpServer {
             local_addr,
             #[cfg(feature = "ssl")]
             acceptor,
+            #[cfg(feature = "ssl")]
+            handshakes: JoinSet::new(),
         })
     }
 
     async fn accept(&mut self) -> Result<Poll<(Self::Stream, SocketAddr)>> {
-        let (socket, addr) = self.listener.accept().await?;
-
-        // Disable the Nagle algorithm.
-        // because to maintain real-time, any received data should be processed
-        // as soon as possible.
-        if let Err(e) = socket.set_nodelay(true) {
-            log::warn!("tls socket set nodelay failed!: addr={addr}, err={e}");
-        }
-
+        // Handshakes run in their own tasks so a client that stalls mid-handshake
+        // cannot block the listener from accepting other connections.
         #[cfg(feature = "ssl")]
-        if let Some(ref acceptor) = self.acceptor {
-            return Ok(if let Ok(socket) = acceptor.accept(socket).await {
-                Poll::Ready((MaybeSslStream::Ssl(socket), addr))
-            } else {
-                Poll::Pending
-            });
+        if let Some(acceptor) = self.acceptor.clone() {
+            tokio::select! {
+                ret = self.listener.accept() => {
+                    let (socket, addr) = ret?;
+                    set_nodelay(&socket, addr);
+
+                    self.handshakes.spawn(async move {
+                        match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await {
+                            Ok(Ok(stream)) => Some((stream, addr)),
+                            Ok(Err(e)) => {
+                                log::warn!("tls handshake failed: addr={addr}, err={e}");
+                                None
+                            }
+                            Err(_) => {
+                                log::warn!("tls handshake timed out: addr={addr}");
+                                None
+                            }
+                        }
+                    });
+                }
+                Some(ret) = self.handshakes.join_next() => {
+                    if let Ok(Some((stream, addr))) = ret {
+                        return Ok(Poll::Ready((MaybeSslStream::Ssl(stream), addr)));
+                    }
+                }
+            }
+
+            return Ok(Poll::Pending);
         }
+
+        let (socket, addr) = self.listener.accept().await?;
+        set_nodelay(&socket, addr);
 
         Ok(Poll::Ready((MaybeSslStream::Base(socket), addr)))
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.local_addr)
+    }
+}
+
+// Disable the Nagle algorithm.
+// because to maintain real-time, any received data should be processed
+// as soon as possible.
+fn set_nodelay(socket: &TcpStream, addr: SocketAddr) {
+    if let Err(e) = socket.set_nodelay(true) {
+        log::warn!("tls socket set nodelay failed!: addr={addr}, err={e}");
     }
 }

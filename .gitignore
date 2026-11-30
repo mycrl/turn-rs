@@ -15,3 +15,6 @@ corpus
 artifacts
 coverage
 Cargo.lock
+*.pem
+*.key
+*.crt

@@ -44,6 +44,7 @@ rand = "0.9"
 criterion = { version = "0.7", features = ["async_tokio"] }
 pollster = "0.4.0"
 proptest = "1.4"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [[bench]]
 name = "stun"
