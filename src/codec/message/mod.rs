@@ -607,7 +607,7 @@ impl<'a> Message<'a> {
             return Err(Error::InvalidInput);
         }
 
-        Ok((u16::from_be_bytes(buffer[2..4].try_into()?) + 20) as usize)
+        Ok(u16::from_be_bytes(buffer[2..4].try_into()?) as usize + 20)
     }
 }
 

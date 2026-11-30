@@ -576,3 +576,24 @@ fn helper_returns_without_panicking_on_short_inputs() {
         decode_and_assert(&data);
     }
 }
+
+// A length field near u16::MAX must not wrap to a size below the header length.
+#[test]
+fn message_size_does_not_overflow() {
+    assert_eq!(
+        Decoder::message_size(&[0x40, 0x00, 0xFF, 0xFC], true).unwrap(),
+        0x10000
+    );
+    assert_eq!(
+        Decoder::message_size(&[0x40, 0x00, 0xFF, 0xFF], false).unwrap(),
+        0x10003
+    );
+    assert_eq!(
+        Decoder::message_size(&[0x00, 0x01, 0xFF, 0xEC], true).unwrap(),
+        0x10000
+    );
+    assert_eq!(
+        Decoder::message_size(&[0x00, 0x01, 0xFF, 0xFF], false).unwrap(),
+        0x10013
+    );
+}
