@@ -5,7 +5,8 @@ use anyhow::{Result, anyhow};
 use tokio::{
     net::UdpSocket,
     sync::mpsc::{
-        Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
+        Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, error::TrySendError,
+        unbounded_channel,
     },
 };
 
@@ -94,8 +95,9 @@ impl ProviderServer for UdpServer {
                             }
 
                             if let Some(stream) = sockets.get(&addr) {
-                                if stream.try_send(buffer).is_err()
-                                {
+                                // A full queue only drops this packet; removing the entry would
+                                // spawn a second session for the same peer.
+                                if let Err(TrySendError::Closed(_)) = stream.try_send(buffer) {
                                     sockets.remove(&addr);
                                 }
                             } else {
@@ -122,7 +124,10 @@ impl ProviderServer for UdpServer {
                             }
                         }
                         Some(addr) = close_signal_receiver.recv() => {
-                            let _ = sockets.remove(&addr);
+                            // The entry may already belong to a newer session for this peer.
+                            if sockets.get(&addr).is_some_and(|tx| tx.is_closed()) {
+                                sockets.remove(&addr);
+                            }
                         }
                         else => {
                             break;

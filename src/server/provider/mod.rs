@@ -89,7 +89,12 @@ pub trait ProviderServer: Sized + Send {
                         let mut response_buffer = Buffer::new();
 
                         tokio::select! {
-                            Ok(buffer) = socket.read() => {
+                            ret = socket.read() => {
+                                // A failed read never recovers (EOF, closed queue, bad framing).
+                                let Ok(buffer) = ret else {
+                                    break;
+                                };
+
                                 read_delay = 0;
 
                                 if let Ok(Some(res)) = router.route(&buffer, &mut response_buffer).await
@@ -145,9 +150,6 @@ pub trait ProviderServer: Sized + Send {
                         }
                     }
 
-                    // close the socket
-                    socket.close().await;
-
                     // When the socket connection is closed, the procedure to close the session is
                     // process directly once, avoiding the connection being disconnected
                     // directly without going through the closing
@@ -155,6 +157,10 @@ pub trait ProviderServer: Sized + Send {
                     service.get_session_manager().refresh(&id, 0);
 
                     switch.remove(&id);
+
+                    // Close last: once closed, a new UDP session for the same peer may start on
+                    // another worker, and the cleanup above must not tear it down.
+                    socket.close().await;
 
                     log::info!(
                         "socket disconnect: addr={address:?}, interface={local_addr:?}, transport={transport:?}"
