@@ -1,7 +1,7 @@
-use std::{net::SocketAddr, task::Poll};
+use std::{io::ErrorKind, net::SocketAddr, task::Poll, time::Duration};
 
 #[cfg(feature = "ssl")]
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 #[cfg(feature = "ssl")]
 use tokio::{task::JoinSet, time::timeout};
@@ -11,6 +11,7 @@ use bytes::BytesMut;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    time::{Instant, sleep_until},
 };
 
 #[cfg(feature = "ssl")]
@@ -121,6 +122,7 @@ pub struct TcpServer {
     acceptor: Option<TlsAcceptor>,
     #[cfg(feature = "ssl")]
     handshakes: JoinSet<Option<(TlsStream<TcpStream>, SocketAddr)>>,
+    accept_paused_until: Option<Instant>,
 }
 
 impl ProviderServer for TcpServer {
@@ -152,6 +154,7 @@ impl ProviderServer for TcpServer {
             acceptor,
             #[cfg(feature = "ssl")]
             handshakes: JoinSet::new(),
+            accept_paused_until: None,
         })
     }
 
@@ -160,28 +163,38 @@ impl ProviderServer for TcpServer {
         // cannot block the listener from accepting other connections.
         #[cfg(feature = "ssl")]
         if let Some(acceptor) = self.acceptor.clone() {
-            tokio::select! {
-                ret = self.listener.accept() => {
-                    let (socket, addr) = ret?;
-                    set_nodelay(&socket, addr);
+            let paused_until = self.accept_paused_until;
 
-                    self.handshakes.spawn(async move {
-                        match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await {
-                            Ok(Ok(stream)) => Some((stream, addr)),
-                            Ok(Err(e)) => {
-                                log::warn!("tls handshake failed: addr={addr}, err={e}");
-                                None
-                            }
-                            Err(_) => {
-                                log::warn!("tls handshake timed out: addr={addr}");
-                                None
-                            }
-                        }
-                    });
-                }
+            tokio::select! {
+                biased;
                 Some(ret) = self.handshakes.join_next() => {
                     if let Ok(Some((stream, addr))) = ret {
                         return Ok(Poll::Ready((TcpSession::new(MaybeSslStream::Ssl(stream)), addr)));
+                    }
+                }
+                _ = sleep_until(paused_until.unwrap_or_else(Instant::now)), if paused_until.is_some() => {
+                    self.accept_paused_until = None;
+                }
+                ret = self.listener.accept(), if paused_until.is_none() => {
+                    match ret {
+                        Ok((socket, addr)) => {
+                            set_nodelay(&socket, addr);
+
+                            self.handshakes.spawn(async move {
+                                match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await {
+                                    Ok(Ok(stream)) => Some((stream, addr)),
+                                    Ok(Err(e)) => {
+                                        log::warn!("tls handshake failed: addr={addr}, err={e}");
+                                        None
+                                    }
+                                    Err(_) => {
+                                        log::warn!("tls handshake timed out: addr={addr}");
+                                        None
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => self.accept_paused_until = accept_error_backoff(e),
                     }
                 }
             }
@@ -189,18 +202,48 @@ impl ProviderServer for TcpServer {
             return Ok(Poll::Pending);
         }
 
-        let (socket, addr) = self.listener.accept().await?;
-        set_nodelay(&socket, addr);
+        if let Some(until) = self.accept_paused_until.take() {
+            sleep_until(until).await;
+        }
 
-        Ok(Poll::Ready((
-            TcpSession::new(MaybeSslStream::Base(socket)),
-            addr,
-        )))
+        match self.listener.accept().await {
+            Ok((socket, addr)) => {
+                set_nodelay(&socket, addr);
+
+                Ok(Poll::Ready((
+                    TcpSession::new(MaybeSslStream::Base(socket)),
+                    addr,
+                )))
+            }
+            Err(e) => {
+                self.accept_paused_until = accept_error_backoff(e);
+
+                Ok(Poll::Pending)
+            }
+        }
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.local_addr)
     }
+}
+
+// Pause after a failed accept, like axum, so a lasting error (e.g. EMFILE when out of
+// file descriptors) is retried instead of shutting the whole server down.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+
+// Errors from a single aborted connection are retried at once; anything else pauses
+// accepting until the returned deadline.
+fn accept_error_backoff(e: std::io::Error) -> Option<Instant> {
+    if matches!(
+        e.kind(),
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+    ) {
+        return None;
+    }
+
+    log::warn!("tcp accept failed: err={e}");
+    Some(Instant::now() + ACCEPT_ERROR_BACKOFF)
 }
 
 // Disable the Nagle algorithm.
