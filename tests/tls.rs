@@ -1,9 +1,14 @@
 #![cfg(feature = "ssl")]
 
-use std::{fs, sync::Arc, time::Duration};
+mod common;
+
+use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    net::TcpStream,
+    time::{sleep, timeout},
+};
 use tokio_rustls::{
     TlsConnector,
     rustls::{
@@ -15,6 +20,22 @@ use turn_server::{
     config::{Config, Interface, Log, Server, Ssl},
     start_server,
 };
+
+// Writes a fresh self-signed certificate for `localhost`; returns it for the client
+// to trust. Generated per run so no key material lives in the repository.
+fn write_cert(dir: &Path) -> Result<(CertificateDer<'static>, String, String)> {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let private_key = dir.join("server.key");
+    let certificate_chain = dir.join("server.pem");
+    fs::write(&private_key, certified.key_pair.serialize_pem())?;
+    fs::write(&certificate_chain, certified.cert.pem())?;
+
+    Ok((
+        certified.cert.der().clone(),
+        private_key.to_string_lossy().into_owned(),
+        certificate_chain.to_string_lossy().into_owned(),
+    ))
+}
 
 async fn tls_handshake(addr: &str, cert: &CertificateDer<'static>) -> Result<()> {
     let mut roots = RootCertStore::empty();
@@ -40,16 +61,8 @@ async fn tls_handshake(addr: &str, cert: &CertificateDer<'static>) -> Result<()>
 async fn stalled_tls_handshake_does_not_block_accept() -> Result<()> {
     let addr = "127.0.0.1:34780";
 
-    // Generated per run so no key material lives in the repository.
-    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
-    let cert = certified.cert.der().clone();
-
-    let dir = std::env::temp_dir().join(format!("turn-rs-tls-test-{}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    let private_key = dir.join("server.key");
-    let certificate_chain = dir.join("server.pem");
-    fs::write(&private_key, certified.key_pair.serialize_pem())?;
-    fs::write(&certificate_chain, certified.cert.pem())?;
+    let dir = common::TempDir::new("tls-test")?;
+    let (cert, private_key, certificate_chain) = write_cert(dir.path())?;
 
     tokio::spawn(start_server(Config {
         log: Log::default(),
@@ -60,8 +73,8 @@ async fn stalled_tls_handshake_does_not_block_accept() -> Result<()> {
                 external: addr.parse()?,
                 idle_timeout: 30,
                 ssl: Some(Ssl {
-                    private_key: private_key.to_string_lossy().into_owned(),
-                    certificate_chain: certificate_chain.to_string_lossy().into_owned(),
+                    private_key,
+                    certificate_chain,
                 }),
             }],
             ..Default::default()
@@ -72,17 +85,71 @@ async fn stalled_tls_handshake_does_not_block_accept() -> Result<()> {
     // Wait until the listener is up.
     timeout(Duration::from_secs(5), async {
         while tls_handshake(addr, &cert).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            sleep(Duration::from_millis(50)).await;
         }
     })
     .await?;
 
     let _stalled = TcpStream::connect(addr).await?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    sleep(Duration::from_millis(100)).await;
 
-    let res = timeout(Duration::from_secs(2), tls_handshake(addr, &cert)).await;
-    let _ = fs::remove_dir_all(&dir);
-    res??;
+    timeout(Duration::from_secs(2), tls_handshake(addr, &cert)).await??;
 
     Ok(())
+}
+
+// Mute connections piling up in pending handshakes can exhaust file descriptors;
+// the TLS listener must survive that and accept again once they are released.
+#[cfg(unix)]
+#[tokio::test]
+async fn fd_exhaustion_does_not_stop_tls_listener() -> Result<()> {
+    let addr = "127.0.0.1:34784";
+
+    let dir = common::TempDir::new("tls-fd-test")?;
+    let (cert, private_key, certificate_chain) = write_cert(dir.path())?;
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[server]\nrealm = \"test\"\n\n[[server.interfaces]]\ntransport = \"tcp\"\nlisten = \"{addr}\"\nexternal = \"{addr}\"\nidle-timeout = 30\n\n[server.interfaces.ssl]\nprivate-key = \"{private_key}\"\ncertificate-chain = \"{certificate_chain}\"\n\n[log]\nlevel = \"error\"\n"
+        ),
+    )?;
+
+    let mut server = common::spawn_with_fd_limit(64, &config)?;
+
+    timeout(Duration::from_secs(10), async {
+        while tls_handshake(addr, &cert).await.is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+
+    let mut mute = Vec::new();
+    for _ in 0..100 {
+        if let Ok(stream) = TcpStream::connect(addr).await {
+            mute.push(stream);
+        }
+    }
+
+    sleep(Duration::from_secs(1)).await;
+    let exited = server.try_wait()?;
+    drop(mute);
+
+    let res = async {
+        assert!(exited.is_none(), "server exited: {exited:?}");
+
+        // Released descriptors let the listener accept again after the backoff.
+        timeout(Duration::from_secs(5), async {
+            while tls_handshake(addr, &cert).await.is_err() {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await?;
+
+        Ok(())
+    }
+    .await;
+
+    let _ = server.kill().await;
+    res
 }
