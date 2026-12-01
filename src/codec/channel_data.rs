@@ -59,7 +59,7 @@ impl<'a> ChannelData<'a> {
             return Err(Error::InvalidInput);
         }
 
-        let mut size = (u16::from_be_bytes(bytes[2..4].try_into()?) + 4) as usize;
+        let mut size = u16::from_be_bytes(bytes[2..4].try_into()?) as usize + 4;
         if is_tcp && !size.is_multiple_of(4) {
             size += 4 - (size % 4);
         }
