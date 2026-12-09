@@ -1,0 +1,38 @@
+# Changelog
+
+All notable changes to `turn-server`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+Brings the server in line with RFC 8489 (STUN) and RFC 8656 (TURN) and bounds the state an unauthenticated client can make it hold. Every behaviour that can cut off a client that works today is behind a setting that is off by default.
+
+### Added
+
+- `server.max-lifetime`: longest allocation lifetime granted on Allocate and Refresh, 600 to 3600 s, default 3600. Other values fail at startup.
+- `server.max-allocations-per-user`, `server.max-allocations-per-ip`: live allocation quotas, answered with 486. Default `0`, no limit.
+- `server.strict-allocate-mismatch`: answer a repeated Allocate with a new transaction ID with 437, as RFC 8656 requires. Default off.
+- `server.max-unauthenticated-udp-sources`: cap on UDP sources per interface that have not authenticated. Default `0`, no limit.
+- `server.drain-timeout`: on SIGTERM or SIGINT the server refuses new allocations with 508 and waits this many seconds for running ones before it stops. A second signal stops it at once. Default `0`.
+- `SIGHUP` loads the certificates of the TCP interfaces again; a certificate that fails to load is logged and the old one stays. `turn-server.service` gets `ExecReload`.
+- `hooks.unknown-user-ttl`, `hooks.max-lookups-per-ip`: keep usernames the hook service refused with `NOT_FOUND`, and floods of lookups from one address, off the `GetPassword` backend. Default `0`, off.
+- `auth.static-auth-secret-expiry`: refuse an Allocate whose TURN REST username timestamp has passed. Default off.
+- Prometheus counters `auth_failures{reason}`, `error_responses{code}` and `dropped_packets{reason}`.
+- Library: `ServiceHandler::{on_auth_failure, on_error_response, max_lifetime, draining, alternate_password}` (all with defaults), `AuthFailure`, `Control` and `start_server_with`, `codec::crypto::opaque_string`.
+- `fuzz/`: cargo-fuzz targets for the decoder, the router and TCP framing, and a CI workflow that runs them.
+
+### Changed
+
+- A static password or realm that is not ASCII is accepted with the key of its raw bytes, which is what browsers compute, and with the key of its RFC 8265 OpaqueString form (non-ASCII spaces to a space, then NFC).
+- Authentication follows RFC 8489: REALM and NONCE checks, 438 for a stale nonce, 441 for a wrong credential, 401 for a missing or wrong MESSAGE-INTEGRITY, and signed error responses. MESSAGE-INTEGRITY-SHA256 is real HMAC-SHA256, with SHA-256 password negotiation.
+- Permissions are keyed by peer IP address, not by address and port.
+- An allocation lives by its LIFETIME; only idle connections are reaped.
+- Unknown comprehension-required attributes are answered with 420, FINGERPRINT is checked, RFC 3489 clients are served, and reserved bytes are ignored.
+- Allocate and relaying follow RFC 8656: replay of a request, UDP relay, 442 and 508, bounded queues, frames up to 64 KiB, and the relayed address.
+- Public API additions only, except `ServerOptions`, which gained `max_unauthenticated` and `reload`: code that builds it with a struct literal must set them.
+
+### Fixed
+
+- `idle-timeout` of an interface, the spelling the documentation and the example file use, was ignored (the default 20 was used) because only `idle_timeout` was read. Both spellings are read now, so a file that has `idle-timeout = N` starts to act on N after the upgrade.
+- TCP accept pauses and retries when the process runs out of file descriptors instead of ending the listener; UDP and pooled buffer handling is hardened.
+- The decoder rejects unpadded attributes and truncated PASSWORD-ALGORITHM parameters, and an empty CHANNEL-NUMBER is read without a panic; the tests fuzz it with random bytes.
+- ChannelData relay, and a 403 for peers outside the allowed addresses.

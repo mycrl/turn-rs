@@ -1244,3 +1244,6 @@ fn generate_nonce() -> String {
 
 /// The nonce prefix announcing PASSWORD-ALGORITHMS support (RFC 8489 §9.2, §18.1).
 pub const NONCE_COOKIE: &str = "obMatJos2gAAA";
+
+#[cfg(test)]
+mod stateful;

@@ -1,0 +1,35 @@
+name: fuzz
+permissions:
+    contents: read
+on:
+    pull_request:
+        branches:
+            - main
+        paths:
+            - "src/codec/**"
+            - "src/service/**"
+            - "fuzz/**"
+    schedule:
+        - cron: "0 3 * * 1"
+    workflow_dispatch:
+jobs:
+    fuzz:
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                target: [decode, route, tcp_frames]
+        steps:
+            - uses: actions/checkout@v4
+            - name: Install nightly and cargo-fuzz
+              run: |
+                  rustup toolchain install nightly --profile minimal
+                  cargo install cargo-fuzz --locked
+            - name: Fuzz ${{ matrix.target }} for ten minutes
+              run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600
+            - name: Keep the crashing input
+              if: failure()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: fuzz-${{ matrix.target }}-crash
+                  path: fuzz/artifacts/${{ matrix.target }}

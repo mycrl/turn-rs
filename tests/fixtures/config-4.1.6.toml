@@ -1,0 +1,65 @@
+# Every key of the 4.1.6 release, with the values of a deployment behind a public address.
+[server]
+port-range = "49152..65535"
+max-threads = 8
+realm = "turn.example.org"
+
+[[server.interfaces]]
+transport = "udp"
+listen = "0.0.0.0:3478"
+external = "203.0.113.10:3478"
+idle-timeout = 30
+mtu = 1400
+
+[[server.interfaces]]
+transport = "tcp"
+listen = "0.0.0.0:3478"
+external = "203.0.113.10:3478"
+idle-timeout = 60
+
+[[server.interfaces]]
+transport = "tcp"
+listen = "0.0.0.0:443"
+external = "203.0.113.10:443"
+idle-timeout = 60
+
+[server.interfaces.ssl]
+private-key = "/etc/turn-server/tls.key"
+certificate-chain = "/etc/turn-server/tls.pem"
+
+[hooks]
+endpoint = "https://hooks.example.org:8443"
+max-channel-size = 2048
+timeout = 10
+
+[hooks.ssl]
+private-key = "/etc/turn-server/hooks.key"
+certificate-chain = "/etc/turn-server/hooks.pem"
+
+[api]
+listen = "127.0.0.1:3000"
+timeout = 15
+
+[api.ssl]
+private-key = "/etc/turn-server/api.key"
+certificate-chain = "/etc/turn-server/api.pem"
+
+[prometheus]
+listen = "127.0.0.1:9184"
+
+[prometheus.ssl]
+private-key = "/etc/turn-server/metrics.key"
+certificate-chain = "/etc/turn-server/metrics.pem"
+
+[log]
+level = "debug"
+stdout = false
+file-directory = "/var/log/turn-server"
+
+[auth]
+static-auth-secret = "change-me"
+enable-hooks-auth = true
+
+[auth.static-credentials]
+user1 = "test"
+user2 = "test"

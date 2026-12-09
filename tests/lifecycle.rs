@@ -118,6 +118,7 @@ struct Params {
     // Reuse this transaction ID, as a retransmission does.
     txid: Option<u8>,
     peer: Option<SocketAddr>,
+    channel: Option<u16>,
 }
 
 struct Reply {
@@ -208,6 +209,10 @@ impl<'a, T: ServiceHandler + Clone> Client<'a, T> {
 
             if let Some(family) = params.family {
                 message.append::<RequestedAddressFamily>(family);
+            }
+
+            if let Some(channel) = params.channel {
+                message.append::<ChannelNumber>(channel);
             }
 
             if let Some(lifetime) = params.lifetime {
@@ -617,6 +622,63 @@ async fn allocate_retransmission_replays_the_response() {
         assert_eq!(again.raw, first.raw);
         assert_eq!(again.relayed, first.relayed);
         assert_eq!(service.get_session_manager().allocated(), 1);
+    }
+}
+
+// A lost response makes the client send the same request again. The server must answer it with a
+// success too, because any error there makes the client give up on the relay.
+#[tokio::test]
+async fn lost_response_retransmissions_succeed() {
+    let service = service_with(
+        config(),
+        vec![interface("127.0.0.1:3478")],
+        PortRange::default(),
+    )
+    .await;
+    let mut a = Client::login(&service, identifier(9801)).await;
+    let mut b = Client::login_as(&service, identifier(9802), OTHER).await;
+
+    a.allocate(None).await;
+    let b_relayed = b.allocate(None).await.relayed.unwrap();
+
+    let requests = [
+        (
+            CREATE_PERMISSION_REQUEST,
+            CREATE_PERMISSION_RESPONSE,
+            Params {
+                peer: Some(b_relayed),
+                txid: Some(50),
+                ..Default::default()
+            },
+        ),
+        (
+            CHANNEL_BIND_REQUEST,
+            CHANNEL_BIND_RESPONSE,
+            Params {
+                peer: Some(b_relayed),
+                channel: Some(0x4000),
+                txid: Some(51),
+                ..Default::default()
+            },
+        ),
+        (
+            REFRESH_REQUEST,
+            REFRESH_RESPONSE,
+            Params {
+                lifetime: Some(600),
+                txid: Some(52),
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (request, response, params) in requests {
+        for attempt in 0..3 {
+            let reply = a.send(request, params).await;
+
+            assert_eq!(reply.error, None, "{request:?} attempt {attempt}");
+            assert_eq!(reply.method, response, "{request:?} attempt {attempt}");
+        }
     }
 }
 
