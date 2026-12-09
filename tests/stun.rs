@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use bytes::BytesMut;
 use proptest::{array, char::range, collection::vec, option, prelude::*, prop_oneof};
-use turn_server::prelude::*;
+use turn_server::{codec::message::attributes::address::IpFamily, prelude::*};
 
 macro_rules! assert_decoded {
     (message {
@@ -596,4 +596,32 @@ fn message_size_does_not_overflow() {
         Decoder::message_size(&[0x00, 0x01, 0xFF, 0xFF], false).unwrap(),
         0x10013
     );
+}
+
+#[test]
+fn attributes_with_rffu_have_rfc_lengths() {
+    let transaction_id = [7u8; 12];
+    let mut bytes = BytesMut::new();
+
+    {
+        let mut message = MessageEncoder::new(CHANNEL_BIND_REQUEST, &transaction_id, &mut bytes);
+        message.append::<ChannelNumber>(0x4001);
+        message.append::<RequestedAddressFamily>(IpFamily::V6);
+        message.append::<AdditionalAddressFamily>(IpFamily::V6);
+        message.flush(None).unwrap();
+    }
+
+    assert_eq!(
+        &bytes[20..],
+        &[
+            0x00, 0x0C, 0x00, 0x04, 0x40, 0x01, 0x00, 0x00, // CHANNEL-NUMBER
+            0x00, 0x17, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00, // REQUESTED-ADDRESS-FAMILY
+            0x80, 0x00, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00, // ADDITIONAL-ADDRESS-FAMILY
+        ][..]
+    );
+
+    let mut decoder = Decoder::default();
+    let message = decoder.decode(&bytes).unwrap().into_message().unwrap();
+    assert_eq!(message.get::<ChannelNumber>(), Some(0x4001));
+    assert_eq!(message.get::<RequestedAddressFamily>(), Some(IpFamily::V6));
 }

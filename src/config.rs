@@ -26,7 +26,11 @@ pub struct Ssl {
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
-#[serde(tag = "transport", rename_all = "kebab-case")]
+#[serde(
+    tag = "transport",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case"
+)]
 pub enum Interface {
     Tcp {
         listen: SocketAddr,
@@ -42,10 +46,11 @@ pub enum Interface {
         ///
         /// Idle timeout
         ///
-        /// If no packet is received within the specified number of seconds, the
-        /// connection will be closed to prevent resources from being occupied
-        /// for a long time.
-        #[serde(default = "Interface::idle_timeout")]
+        /// If no packet is received within the specified number of seconds, a
+        /// connection without an allocation will be closed to prevent resources
+        /// from being occupied for a long time. A connection holding an
+        /// allocation lives as long as the allocation does.
+        #[serde(default = "Interface::idle_timeout", alias = "idle_timeout")]
         idle_timeout: u32,
         ///
         /// SSL configuration
@@ -71,10 +76,11 @@ pub enum Interface {
         ///
         /// Idle timeout
         ///
-        /// If no packet is received within the specified number of seconds, the
-        /// connection will be closed to prevent resources from being occupied
-        /// for a long time.
-        #[serde(default = "Interface::idle_timeout")]
+        /// If no packet is received within the specified number of seconds, a
+        /// connection without an allocation will be closed to prevent resources
+        /// from being occupied for a long time. A connection holding an
+        /// allocation lives as long as the allocation does.
+        #[serde(default = "Interface::idle_timeout", alias = "idle_timeout")]
         idle_timeout: u32,
         /// !Deprecated
         ///
@@ -127,6 +133,22 @@ pub struct Server {
     ///
     #[serde(default)]
     pub interfaces: Vec<Interface>,
+    ///
+    /// Maximum live allocations one username may hold, 0 for no limit.
+    ///
+    /// A further Allocate is answered with 486 (Allocation Quota Reached).
+    ///
+    #[serde(default)]
+    pub max_allocations_per_user: usize,
+    ///
+    /// Maximum live allocations one client IP address may hold, 0 for no
+    /// limit.
+    ///
+    /// Clients behind one NAT share an address, so keep it well above the
+    /// number of users expected behind a single one.
+    ///
+    #[serde(default)]
+    pub max_allocations_per_ip: usize,
 }
 
 impl Server {
@@ -174,6 +196,8 @@ impl Default for Server {
             interfaces: Default::default(),
             port_range: Self::port_range(),
             max_threads: Self::max_threads(),
+            max_allocations_per_user: 0,
+            max_allocations_per_ip: 0,
         }
     }
 }
@@ -372,6 +396,13 @@ pub struct Auth {
     /// Hooks API to obtain the key.
     ///
     pub static_auth_secret: Option<String>,
+    ///
+    /// Refuse Allocate when the timestamp in a TURN REST username has passed.
+    ///
+    /// Only Allocate is checked, so calls already running are not cut off.
+    ///
+    #[serde(default)]
+    pub static_auth_secret_expiry: bool,
     #[serde(default)]
     pub enable_hooks_auth: bool,
 }

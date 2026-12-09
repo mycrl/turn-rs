@@ -10,6 +10,21 @@ port-range = "49152..65535"
 max-threads = 12
 #
 #
+# Maximum live allocations one username may hold. The next
+# Allocate is answered with 486 (Allocation Quota Reached).
+# 0 means no limit.
+#
+max-allocations-per-user = 0
+#
+#
+# Maximum live allocations one client IP address may hold,
+# counted over all its connections. Clients behind one NAT
+# share an address, so keep it well above the number of users
+# expected behind a single one. 0 means no limit.
+#
+max-allocations-per-ip = 0
+#
+#
 # turn server realm
 #
 # specify the domain where the server is located. for a single node,
@@ -43,8 +58,10 @@ external = "127.0.0.1:3478"
 # Idle timeout
 #
 # If no packet is received within the specified number of
-# seconds, the connection will be closed to prevent resources
-# from being occupied for a long time.
+# seconds, a connection without an allocation will be closed to
+# prevent resources from being occupied for a long time. A
+# connection holding an allocation is kept for as long as the
+# allocation lives (its LIFETIME), however quiet it is.
 #
 idle-timeout = 20
 #
@@ -173,6 +190,13 @@ enable-hooks-auth = false
 # Hooks API to obtain the key.
 #
 # static-auth-secret = ""
+#
+#
+# Refuse Allocate when the timestamp in a TURN REST username
+# ("<unix time>:<user>") has passed or is not a number. Only Allocate
+# is checked, so calls already running are not cut off.
+#
+# static-auth-secret-expiry = false
 #
 #
 # static user password

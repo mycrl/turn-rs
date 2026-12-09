@@ -40,6 +40,23 @@ pub trait ServiceHandler: Send + Sync + 'static {
         algorithm: PasswordAlgorithm,
     ) -> impl Future<Output = Option<Password>> + Send;
 
+    /// Most live allocations one username may hold; 0 means no limit.
+    fn max_allocations_per_user(&self) -> usize {
+        0
+    }
+
+    /// Most live allocations one client IP address may hold; 0 means no limit.
+    fn max_allocations_per_ip(&self) -> usize {
+        0
+    }
+
+    /// Whether `username` may no longer allocate. Only Allocate checks it, so running calls
+    /// keep their allocation.
+    #[allow(unused_variables)]
+    fn credentials_expired(&self, username: &str) -> bool {
+        false
+    }
+
     /// allocate request
     ///
     /// [rfc8489](https://tools.ietf.org/html/rfc8489)

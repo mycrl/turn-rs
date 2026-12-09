@@ -1,3 +1,5 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 #[cfg(feature = "api")]
 use std::sync::Arc;
 
@@ -63,6 +65,31 @@ impl Handler {
 }
 
 impl ServiceHandler for Handler {
+    fn max_allocations_per_user(&self) -> usize {
+        self.config.server.max_allocations_per_user
+    }
+
+    fn max_allocations_per_ip(&self) -> usize {
+        self.config.server.max_allocations_per_ip
+    }
+
+    fn credentials_expired(&self, username: &str) -> bool {
+        let auth = &self.config.auth;
+        if !auth.static_auth_secret_expiry
+            || auth.static_auth_secret.is_none()
+            || auth.static_credentials.contains_key(username)
+        {
+            return false;
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|it| it.as_secs())
+            .unwrap_or(0);
+
+        rest_username_expired(username, now)
+    }
+
     async fn get_password(
         &self,
         id: &Identifier,
@@ -341,5 +368,28 @@ impl ServiceHandler for Handler {
                 username: username.to_string(),
             }));
         }
+    }
+}
+
+// TURN REST usernames are "<expiry unix time>[:<user>]"; anything else counts as expired.
+fn rest_username_expired(username: &str, now: u64) -> bool {
+    username
+        .split(':')
+        .next()
+        .and_then(|it| it.parse::<u64>().ok())
+        .is_none_or(|expiry| expiry <= now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rest_username_expired;
+
+    #[test]
+    fn rest_username_expiry() {
+        assert!(!rest_username_expired("1000:alice", 999));
+        assert!(!rest_username_expired("1000", 999));
+        assert!(rest_username_expired("1000:alice", 1000));
+        assert!(rest_username_expired("alice", 0));
+        assert!(rest_username_expired(":alice", 0));
     }
 }

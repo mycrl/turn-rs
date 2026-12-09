@@ -140,8 +140,15 @@ pub trait ProviderServer: Sized + Send {
                             _ = interval.tick() => {
                                 read_delay += 1;
 
+                                // Only a 5-tuple without an allocation is reaped for idleness; an
+                                // allocation lives by its LIFETIME, and this task owns its
+                                // Switch receiver.
                                 if read_delay >= idle_timeout {
-                                    break;
+                                    if service.get_session_manager().has_allocation(&id) {
+                                        read_delay = 0;
+                                    } else {
+                                        break;
+                                    }
                                 }
                             }
                             else => {
@@ -252,5 +259,358 @@ mod tests {
         assert!(ret.is_err());
 
         Ok(())
+    }
+
+    // Idle timeout: it reaps a 5-tuple without an allocation; an allocation lives by
+    // LIFETIME, so its connection (and, for UDP, its Switch receiver) stays up.
+    mod idle {
+        use super::*;
+
+        use std::sync::atomic::{AtomicU16, Ordering};
+
+        use bytes::BytesMut;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpStream, UdpSocket},
+            time::{sleep, timeout},
+        };
+
+        use crate::{
+            codec::{
+                Decoder,
+                crypto::generate_password,
+                message::{
+                    MessageEncoder,
+                    attributes::{
+                        Lifetime, Nonce, PasswordAlgorithm, Realm, RequestedTransport, UserName,
+                    },
+                    methods::{
+                        ALLOCATE_REQUEST, ALLOCATE_RESPONSE, Method, REFRESH_REQUEST,
+                        REFRESH_RESPONSE,
+                    },
+                },
+            },
+            server::provider::{tcp::TcpServer, udp::UdpServer},
+            service::InterfaceAddr,
+        };
+
+        const REALM: &str = "test";
+        const USER: &str = "user";
+        const PASS: &str = "pass";
+
+        // The first tick fires at once, so a limit of 2 reaps after about a second of silence;
+        // the wait spans a few ticks past that.
+        const IDLE_LIMIT: u32 = 2;
+        const IDLE_WAIT: Duration = Duration::from_millis(3500);
+
+        fn request(method: Method, nonce: Option<&str>, lifetime: Option<u32>) -> BytesMut {
+            let password = generate_password(USER, PASS, REALM, PasswordAlgorithm::Md5);
+            let transaction_id = [7u8; 12];
+            let mut bytes = BytesMut::new();
+
+            {
+                let mut message = MessageEncoder::new(method, &transaction_id, &mut bytes);
+
+                if method == ALLOCATE_REQUEST {
+                    message.append::<RequestedTransport>(RequestedTransport::Udp);
+                }
+
+                if let Some(lifetime) = lifetime {
+                    message.append::<Lifetime>(lifetime);
+                }
+
+                if let Some(nonce) = nonce {
+                    message.append::<UserName>(USER);
+                    message.append::<Realm>(REALM);
+                    message.append::<Nonce>(nonce);
+                }
+
+                message.flush(nonce.map(|_| &password)).unwrap();
+            }
+
+            bytes
+        }
+
+        fn decode(reply: &[u8]) -> (Method, Option<String>) {
+            let mut decoder = Decoder::default();
+            let message = decoder.decode(reply).unwrap().into_message().unwrap();
+
+            (message.method(), message.get::<Nonce>().map(str::to_string))
+        }
+
+        enum Link {
+            Udp(UdpSocket),
+            Tcp(TcpStream),
+        }
+
+        struct Client {
+            link: Link,
+            server: SocketAddr,
+            nonce: String,
+        }
+
+        impl Client {
+            async fn udp(server: SocketAddr) -> Self {
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                socket.connect(server).await.unwrap();
+
+                Self {
+                    link: Link::Udp(socket),
+                    nonce: String::new(),
+                    server,
+                }
+            }
+
+            async fn tcp(server: SocketAddr) -> Self {
+                Self {
+                    link: Link::Tcp(TcpStream::connect(server).await.unwrap()),
+                    nonce: String::new(),
+                    server,
+                }
+            }
+
+            async fn exchange(&mut self, request: &[u8]) -> Vec<u8> {
+                match &mut self.link {
+                    Link::Udp(socket) => {
+                        socket.send(request).await.unwrap();
+
+                        let mut buffer = vec![0u8; 1500];
+                        let size = timeout(Duration::from_secs(2), socket.recv(&mut buffer))
+                            .await
+                            .unwrap()
+                            .unwrap();
+
+                        buffer.truncate(size);
+                        buffer
+                    }
+                    Link::Tcp(stream) => {
+                        stream.write_all(request).await.unwrap();
+
+                        let mut reply = vec![0u8; 20];
+                        timeout(Duration::from_secs(2), stream.read_exact(&mut reply))
+                            .await
+                            .unwrap()
+                            .unwrap();
+
+                        let body = u16::from_be_bytes([reply[2], reply[3]]) as usize;
+                        reply.resize(20 + body, 0);
+                        stream.read_exact(&mut reply[20..]).await.unwrap();
+                        reply
+                    }
+                }
+            }
+
+            fn id(&self) -> Identifier {
+                Identifier {
+                    source: match &self.link {
+                        Link::Udp(socket) => socket.local_addr().unwrap(),
+                        Link::Tcp(stream) => stream.local_addr().unwrap(),
+                    },
+                    transport: match self.link {
+                        Link::Udp(_) => Transport::Udp,
+                        Link::Tcp(_) => Transport::Tcp,
+                    },
+                    interface: self.server,
+                    external: self.server,
+                }
+            }
+
+            // The 401 challenge, which leaves a session without an allocation.
+            async fn challenge(&mut self) {
+                let reply = self.exchange(&request(ALLOCATE_REQUEST, None, None)).await;
+
+                self.nonce = decode(&reply).1.expect("401 carries a nonce");
+            }
+
+            async fn allocate(&mut self) {
+                self.challenge().await;
+
+                let nonce = self.nonce.clone();
+                let reply = self
+                    .exchange(&request(ALLOCATE_REQUEST, Some(&nonce), None))
+                    .await;
+
+                assert_eq!(decode(&reply).0, ALLOCATE_RESPONSE);
+            }
+
+            async fn delete_allocation(&mut self) {
+                let nonce = self.nonce.clone();
+                let reply = self
+                    .exchange(&request(REFRESH_REQUEST, Some(&nonce), Some(0)))
+                    .await;
+
+                assert_eq!(decode(&reply).0, REFRESH_RESPONSE);
+            }
+
+            // Whether data pushed through the Switch reaches the client, i.e. whether
+            // its connection task still owns the Switch receiver.
+            async fn receives_relayed(&mut self, switch: &Switch) -> bool {
+                let mut buffer = Buffer::new();
+                buffer.extend_from_slice(&[0x40, 0x00, 0x00, 0x00]);
+                switch.send(&self.id(), buffer);
+
+                let mut received = [0u8; 4];
+                let wait = Duration::from_secs(1);
+
+                match &mut self.link {
+                    Link::Udp(socket) => {
+                        matches!(timeout(wait, socket.recv(&mut received)).await, Ok(Ok(4)))
+                    }
+                    Link::Tcp(stream) => matches!(
+                        timeout(wait, stream.read_exact(&mut received)).await,
+                        Ok(Ok(_))
+                    ),
+                }
+            }
+
+            // The server closed the connection (TCP only).
+            async fn is_closed(&mut self) -> bool {
+                let Link::Tcp(stream) = &mut self.link else {
+                    unreachable!()
+                };
+
+                matches!(
+                    timeout(Duration::from_secs(1), stream.read(&mut [0u8; 1])).await,
+                    Ok(Ok(0) | Err(_))
+                )
+            }
+        }
+
+        // Each test gets its own port; the range stays clear of the ports other tests use.
+        fn next_addr() -> SocketAddr {
+            static NEXT_PORT: AtomicU16 = AtomicU16::new(35100);
+
+            SocketAddr::from(([127, 0, 0, 1], NEXT_PORT.fetch_add(1, Ordering::Relaxed)))
+        }
+
+        async fn start<S: ProviderServer + 'static>(
+            transport: Transport,
+        ) -> (SocketAddr, Service, Switch) {
+            let mut config = Config::default();
+            config.server.realm = REALM.to_string();
+            config
+                .auth
+                .static_credentials
+                .insert(USER.to_string(), PASS.to_string());
+
+            let addr = next_addr();
+            let statistics = Statistics::default();
+            let service = TurnService::new(ServiceOptions {
+                realm: REALM.to_string(),
+                port_range: config.server.port_range,
+                // A TURNS-only server is not supported yet: an Allocate over TCP needs a UDP
+                // interface to take the relayed address from.
+                interfaces: vec![InterfaceAddr {
+                    addr,
+                    external: addr,
+                    transport: Transport::Udp,
+                }],
+                handler: Handler::new(config, statistics.clone()).await.unwrap(),
+            });
+
+            let switch = Switch::default();
+
+            tokio::spawn(S::start(
+                ServerOptions {
+                    idle_timeout: IDLE_LIMIT,
+                    external: addr,
+                    listen: addr,
+                    ssl: None,
+                    mtu: 1500,
+                    transport,
+                },
+                service.clone(),
+                statistics,
+                switch.clone(),
+            ));
+
+            // Let the listener bind.
+            sleep(Duration::from_millis(300)).await;
+
+            (addr, service, switch)
+        }
+
+        fn has_session(service: &Service, id: &Identifier) -> bool {
+            service
+                .get_session_manager()
+                .get_session(id)
+                .get_ref()
+                .is_some()
+        }
+
+        #[tokio::test]
+        async fn udp_allocation_outlives_idle_timeout() {
+            let (addr, service, switch) = start::<UdpServer>(Transport::Udp).await;
+            let mut client = Client::udp(addr).await;
+
+            client.allocate().await;
+            sleep(IDLE_WAIT).await;
+
+            assert!(service.get_session_manager().has_allocation(&client.id()));
+            assert!(client.receives_relayed(&switch).await);
+        }
+
+        #[tokio::test]
+        async fn tcp_allocation_outlives_idle_timeout() {
+            let (addr, service, switch) = start::<TcpServer>(Transport::Tcp).await;
+            let mut client = Client::tcp(addr).await;
+
+            client.allocate().await;
+            sleep(IDLE_WAIT).await;
+
+            assert!(service.get_session_manager().has_allocation(&client.id()));
+            assert!(client.receives_relayed(&switch).await);
+        }
+
+        #[tokio::test]
+        async fn udp_without_allocation_is_reaped() {
+            let (addr, service, switch) = start::<UdpServer>(Transport::Udp).await;
+            let mut client = Client::udp(addr).await;
+
+            client.challenge().await;
+            assert!(has_session(&service, &client.id()));
+
+            sleep(IDLE_WAIT).await;
+
+            assert!(!has_session(&service, &client.id()));
+            assert!(!client.receives_relayed(&switch).await);
+        }
+
+        #[tokio::test]
+        async fn tcp_without_allocation_is_closed() {
+            let (addr, service, _) = start::<TcpServer>(Transport::Tcp).await;
+            let mut client = Client::tcp(addr).await;
+
+            client.challenge().await;
+            sleep(IDLE_WAIT).await;
+
+            assert!(client.is_closed().await);
+            assert!(!has_session(&service, &client.id()));
+        }
+
+        // Once the allocation is gone the idle limit applies again.
+        #[tokio::test]
+        async fn udp_is_reaped_once_allocation_is_deleted() {
+            let (addr, _, switch) = start::<UdpServer>(Transport::Udp).await;
+            let mut client = Client::udp(addr).await;
+
+            client.allocate().await;
+            client.delete_allocation().await;
+            sleep(IDLE_WAIT).await;
+
+            assert!(!client.receives_relayed(&switch).await);
+        }
+
+        #[tokio::test]
+        async fn tcp_is_closed_once_allocation_is_deleted() {
+            let (addr, _, _) = start::<TcpServer>(Transport::Tcp).await;
+            let mut client = Client::tcp(addr).await;
+
+            client.allocate().await;
+            client.delete_allocation().await;
+            sleep(IDLE_WAIT).await;
+
+            assert!(client.is_closed().await);
+        }
     }
 }

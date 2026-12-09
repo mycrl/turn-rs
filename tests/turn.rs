@@ -82,6 +82,7 @@ async fn integration_testing_with_coturn_uclient() -> Result<()> {
                 auth: Auth {
                     enable_hooks_auth: false,
                     static_auth_secret: Some("static_auth_secret".to_string()),
+                    static_auth_secret_expiry: false,
                     static_credentials: {
                         let mut it = HashMap::with_capacity(1);
                         it.insert(

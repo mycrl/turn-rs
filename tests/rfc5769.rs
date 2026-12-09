@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use turn_server::prelude::*;
+use turn_server::{codec::crypto::hmac_sha256, prelude::*};
 
 fn hex(s: &str) -> Vec<u8> {
     s.split_whitespace()
@@ -127,4 +127,36 @@ fn sample_long_term_request() {
     // "The<SOFT HYPHEN>M<FEMININE ORDINAL>tr<ROMAN NUMERAL NINE>" after SASLprep.
     let password = generate_password(username, "TheMatrIX", "example.org", PasswordAlgorithm::Md5);
     assert!(message.verify(&password).is_ok());
+}
+
+// RFC 8489 Appendix B.1.
+fn sha256_request() -> Vec<u8> {
+    hex("00 01 00 9c 21 12 a4 42 78 ad 34 33 c6 ad 72 c0 29 da 41 2e
+         00 1e 00 20 4a 3c f3 8f ef 69 92 bd a9 52 c6 78 04 17 da 0f
+         24 81 94 15 56 9e 60 b2 05 c4 6e 41 40 7f 17 04
+         00 15 00 29 6f 62 4d 61 74 4a 6f 73 32 41 41 41 43 66 2f 2f
+         34 39 39 6b 39 35 34 64 36 4f 4c 33 34 6f 4c 39 46 53 54 76
+         79 36 34 73 41 00 00 00
+         00 14 00 0b 65 78 61 6d 70 6c 65 2e 6f 72 67 00
+         00 1c 00 20 e4 68 6c 8f 0e de b5 90 13 e0 70 90 01 0a 93 ef
+         cc bc cc 54 4c 0a 45 d9 f8 30 aa 6d 6f 73 5a 01")
+}
+
+// The vector's length field (0x9c) is wrong, but its HMAC was computed with it, so only the
+// key and the HMAC are checked here.
+#[test]
+fn sha256_long_term_integrity() {
+    let bytes = sha256_request();
+    let key = generate_password(
+        "\u{30DE}\u{30C8}\u{30EA}\u{30C3}\u{30AF}\u{30B9}",
+        "TheMatrIX",
+        "example.org",
+        PasswordAlgorithm::Sha256,
+    );
+
+    let integrity = bytes.len() - 36;
+    assert_eq!(
+        hmac_sha256(&key, &[&bytes[..integrity]]),
+        bytes[integrity + 4..]
+    );
 }
