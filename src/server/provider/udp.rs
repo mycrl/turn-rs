@@ -1,4 +1,13 @@
-use std::{io::ErrorKind, net::SocketAddr, ops::DerefMut, sync::Arc, task::Poll};
+use std::{
+    io::ErrorKind,
+    net::SocketAddr,
+    ops::DerefMut,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::Poll,
+};
 
 use ahash::{HashMap, HashMapExt};
 use anyhow::{Result, anyhow};
@@ -26,9 +35,23 @@ pub struct UdpSession {
     bytes_receiver: Receiver<Buffer>,
     socket: Arc<UdpSocket>,
     addr: SocketAddr,
+    // Counted against the unauthenticated limit until the session authenticates or ends.
+    unauthenticated: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for UdpSession {
+    fn drop(&mut self) {
+        self.authenticated();
+    }
 }
 
 impl ProviderStream for UdpSession {
+    fn authenticated(&mut self) {
+        if let Some(count) = self.unauthenticated.take() {
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     async fn read(&mut self) -> Result<Buffer> {
         self.bytes_receiver
             .recv()
@@ -80,9 +103,11 @@ impl ProviderServer for UdpServer {
         let socket = Arc::new(UdpSocket::bind(options.listen).await?);
         let (socket_sender, socket_receiver) = unbounded_channel::<UdpSession>();
         let (close_signal_sender, mut close_signal_receiver) = unbounded_channel::<CloseSignal>();
+        let max_unauthenticated = options.max_unauthenticated;
 
         {
             let socket = socket.clone();
+            let unauthenticated = Arc::new(AtomicUsize::new(0));
 
             tokio::spawn(async move {
                 let mut sockets = HashMap::<SocketAddr, Sender<Buffer>>::with_capacity(1024);
@@ -106,6 +131,20 @@ impl ProviderServer for UdpServer {
                         None => buffer,
                     };
 
+                    // A new source holds a task, a queue and a Switch entry before it proves
+                    // anything, so beyond the limit its packets are dropped.
+                    if max_unauthenticated > 0
+                        && unauthenticated.load(Ordering::Relaxed) >= max_unauthenticated
+                    {
+                        #[cfg(feature = "prometheus")]
+                        crate::prometheus::METRICS
+                            .dropped_packets
+                            .with_label_values(&["udp-unauthenticated-limit"])
+                            .inc();
+
+                        return true;
+                    }
+
                     let (tx, bytes_receiver) = channel::<Buffer>(100);
 
                     // Send the first packet to the new socket
@@ -114,9 +153,11 @@ impl ProviderServer for UdpServer {
                     }
 
                     sockets.insert(addr, tx);
+                    unauthenticated.fetch_add(1, Ordering::Relaxed);
 
                     socket_sender
                         .send(UdpSession {
+                            unauthenticated: Some(unauthenticated.clone()),
                             close_signal_sender: close_signal_sender.clone(),
                             socket: socket.clone(),
                             bytes_receiver,

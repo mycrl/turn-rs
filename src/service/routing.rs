@@ -4,7 +4,7 @@ use bytes::BytesMut;
 use rand::seq::IteratorRandom;
 
 use super::{
-    InterfaceAddr, Service, ServiceHandler,
+    AuthFailure, InterfaceAddr, Service, ServiceHandler,
     session::{BindError, Identifier, Relay, SessionManager},
 };
 
@@ -43,6 +43,13 @@ where
     //
     // Allowing arbitrary addresses would pose security risks, such as enabling
     // the TURN server to forward data to any target.
+    // Reports why authentication failed and passes on the error to answer with.
+    fn fail(&self, failure: AuthFailure, error: ErrorType) -> ErrorType {
+        self.state.handler.on_auth_failure(failure);
+
+        error
+    }
+
     #[inline(always)]
     fn verify_ip(&self, address: &SocketAddr) -> bool {
         self.state
@@ -103,7 +110,7 @@ where
         if self.payload.get::<MessageIntegrity>().is_none()
             && self.payload.get::<MessageIntegritySha256>().is_none()
         {
-            return Err(ErrorType::Unauthorized);
+            return Err(self.fail(AuthFailure::NoIntegrity, ErrorType::Unauthorized));
         }
 
         let (Some(username), Some(realm), Some(nonce)) = (
@@ -111,16 +118,16 @@ where
             self.payload.get::<Realm>(),
             self.payload.get::<Nonce>(),
         ) else {
-            return Err(ErrorType::BadRequest);
+            return Err(self.fail(AuthFailure::BadRequest, ErrorType::BadRequest));
         };
 
         if realm != self.state.realm {
-            return Err(ErrorType::Unauthorized);
+            return Err(self.fail(AuthFailure::WrongRealm, ErrorType::Unauthorized));
         }
 
         let manager = &self.state.manager;
         if !manager.check_nonce(&self.state.id, nonce) {
-            return Err(ErrorType::StaleNonce);
+            return Err(self.fail(AuthFailure::StaleNonce, ErrorType::StaleNonce));
         }
 
         // Our nonces carry the "Password algorithms" bit, so a client either names no algorithm
@@ -131,21 +138,20 @@ where
         ) {
             (None, None) => PasswordAlgorithm::Md5,
             (Some(list), Some(it)) if list == PASSWORD_ALGORITHMS && list.contains(&it) => it,
-            _ => return Err(ErrorType::BadRequest),
+            _ => return Err(self.fail(AuthFailure::BadRequest, ErrorType::BadRequest)),
         };
 
-        let password = manager
-            .password(&self.state.id, username, algorithm)
-            .await
-            .ok_or(ErrorType::Unauthorized)?;
+        let Some(password) = manager.password(&self.state.id, username, algorithm).await else {
+            return Err(self.fail(AuthFailure::UnknownUser, ErrorType::Unauthorized));
+        };
 
         if self.payload.verify(&password).is_err() {
-            return Err(ErrorType::Unauthorized);
+            return Err(self.fail(AuthFailure::BadIntegrity, ErrorType::Unauthorized));
         }
 
         manager
             .authenticate(&self.state.id, username, password)
-            .map_err(|_| ErrorType::WrongCredentials)?;
+            .map_err(|_| self.fail(AuthFailure::WrongCredentials, ErrorType::WrongCredentials))?;
 
         Ok((username, password))
     }
@@ -270,6 +276,8 @@ where
 {
     let method = req.payload.method().error()?;
 
+    req.state.handler.on_error_response(error);
+
     {
         let mut message = MessageEncoder::extend(method, req.payload, req.response_buffer);
 
@@ -386,6 +394,10 @@ where
 
     // Unsigned 401, as for any credentials the server does not accept.
     if req.state.handler.credentials_expired(username) {
+        req.state
+            .handler
+            .on_auth_failure(AuthFailure::ExpiredCredentials);
+
         return reject(req, ErrorType::Unauthorized);
     }
 

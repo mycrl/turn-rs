@@ -10,7 +10,10 @@ use crate::{
     Service,
     config::Ssl,
     server::{Switch, buffer::Buffer},
-    service::{Transport, session::Identifier},
+    service::{
+        Transport,
+        session::{Identifier, Session},
+    },
     statistics::{Statistics, Stats},
 };
 
@@ -18,6 +21,9 @@ pub trait ProviderStream: Send + 'static {
     fn read(&mut self) -> impl Future<Output = Result<Buffer>> + Send;
     fn write(&mut self, buffer: &[u8]) -> impl Future<Output = Result<()>> + Send;
     fn close(&mut self) -> impl Future<Output = ()> + Send;
+
+    /// The stream's 5-tuple has authenticated.
+    fn authenticated(&mut self) {}
 }
 
 #[allow(unused)]
@@ -28,6 +34,9 @@ pub struct ServerOptions {
     pub external: SocketAddr,
     pub ssl: Option<Ssl>,
     pub mtu: usize,
+    /// Most UDP sources that have not authenticated yet; packets of new sources beyond it are
+    /// dropped. 0 means no limit.
+    pub max_unauthenticated: usize,
 }
 
 pub trait ProviderServer: Sized + Send {
@@ -74,6 +83,7 @@ pub trait ProviderServer: Sized + Send {
                     transport: options.transport,
                 };
 
+                let mut authenticated = false;
                 let mut router = service.make_router(id);
                 let mut receiver = switch.get_receiver(id);
                 let reporter = statistics.get_reporter(transport);
@@ -97,8 +107,19 @@ pub trait ProviderServer: Sized + Send {
 
                                 read_delay = 0;
 
-                                if let Ok(Some(res)) = router.route(&buffer, &mut response_buffer).await
+                                let routed = router.route(&buffer, &mut response_buffer).await;
+
+                                if !authenticated
+                                    && matches!(
+                                        service.get_session_manager().get_session(&id).get_ref(),
+                                        Some(Session::Authenticated { .. })
+                                    )
                                 {
+                                    authenticated = true;
+                                    socket.authenticated();
+                                }
+
+                                if let Ok(Some(res)) = routed {
 
                                     if let Some(relay) = res.relay {
                                         // The channel data needs to be aligned in multiples of 4 in
@@ -245,6 +266,7 @@ mod tests {
             ServerOptions {
                 transport: Transport::Udp,
                 idle_timeout: 20,
+                max_unauthenticated: 0,
                 listen: addr,
                 external: addr,
                 ssl: None,
@@ -462,6 +484,20 @@ mod tests {
                 }
             }
 
+            // Whether the server answers within a moment (UDP only).
+            async fn answered(&mut self, request: &[u8]) -> bool {
+                let Link::Udp(socket) = &self.link else {
+                    unreachable!()
+                };
+
+                socket.send(request).await.unwrap();
+
+                let mut buffer = vec![0u8; 1500];
+                let wait = Duration::from_millis(500);
+
+                matches!(timeout(wait, socket.recv(&mut buffer)).await, Ok(Ok(_)))
+            }
+
             // The server closed the connection (TCP only).
             async fn is_closed(&mut self) -> bool {
                 let Link::Tcp(stream) = &mut self.link else {
@@ -485,6 +521,13 @@ mod tests {
         async fn start<S: ProviderServer + 'static>(
             transport: Transport,
         ) -> (SocketAddr, Service, Switch) {
+            start_limited::<S>(transport, 0).await
+        }
+
+        async fn start_limited<S: ProviderServer + 'static>(
+            transport: Transport,
+            max_unauthenticated: usize,
+        ) -> (SocketAddr, Service, Switch) {
             let mut config = Config::default();
             config.server.realm = REALM.to_string();
             config
@@ -506,6 +549,7 @@ mod tests {
             tokio::spawn(S::start(
                 ServerOptions {
                     idle_timeout: IDLE_LIMIT,
+                    max_unauthenticated,
                     external: addr,
                     listen: addr,
                     ssl: None,
@@ -579,6 +623,31 @@ mod tests {
 
             assert!(client.is_closed().await);
             assert!(!has_session(&service, &client.id()));
+        }
+
+        // A source past the limit is dropped without an answer; authenticating, or being reaped
+        // as idle, frees its slot, and a source already authenticated is never refused.
+        #[tokio::test]
+        async fn udp_sources_past_the_unauthenticated_limit_are_dropped() {
+            let (addr, _, switch) = start_limited::<UdpServer>(Transport::Udp, 2).await;
+            let challenge = request(ALLOCATE_REQUEST, None, None);
+
+            let mut a = Client::udp(addr).await;
+            let mut b = Client::udp(addr).await;
+            let mut c = Client::udp(addr).await;
+            let mut d = Client::udp(addr).await;
+
+            assert!(a.answered(&challenge).await);
+            assert!(b.answered(&challenge).await);
+            assert!(!c.answered(&challenge).await);
+
+            a.allocate().await;
+            assert!(c.answered(&challenge).await);
+            assert!(!d.answered(&challenge).await);
+            assert!(a.receives_relayed(&switch).await);
+
+            sleep(IDLE_WAIT).await;
+            assert!(d.answered(&challenge).await);
         }
 
         // Once the allocation is gone the idle limit applies again.

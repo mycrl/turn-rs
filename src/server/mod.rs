@@ -32,6 +32,7 @@ pub async fn start_server(config: Config, service: Service, statistics: Statisti
                     ServerOptions {
                         transport: Transport::Udp,
                         idle_timeout,
+                        max_unauthenticated: config.server.max_unauthenticated_udp_sources,
                         ssl: None,
                         external,
                         listen,
@@ -52,6 +53,7 @@ pub async fn start_server(config: Config, service: Service, statistics: Statisti
                     ServerOptions {
                         transport: Transport::Tcp,
                         idle_timeout,
+                        max_unauthenticated: 0,
                         external,
                         listen,
                         mtu: 0,

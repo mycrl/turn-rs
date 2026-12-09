@@ -192,34 +192,93 @@ impl RpcHooksService {
         username: &str,
         algorithm: PasswordAlgorithm,
     ) -> Option<Password> {
-        if let Some(inner) = &self.0 {
-            use sdk::protos::PasswordAlgorithm;
-
-            let algorithm: PasswordAlgorithm = algorithm.into();
-
-            let password = inner
-                .client
-                .lock()
-                .await
-                .get_password(Request::new(GetTurnPasswordRequest {
-                    id: Some(id.into()),
-                    realm: realm.to_string(),
-                    username: username.to_string(),
-                    algorithm: algorithm as i32,
-                }))
-                .await
-                .ok()?
-                .into_inner()
-                .password;
-
-            return Some(match algorithm {
-                PasswordAlgorithm::Md5 => Password::Md5(password.try_into().ok()?),
-                PasswordAlgorithm::Sha256 => Password::Sha256(password.try_into().ok()?),
-                PasswordAlgorithm::Unspecified => unreachable!(),
-            });
+        match self.lookup_password(id, realm, username, algorithm).await {
+            Lookup::Found(password) => Some(password),
+            Lookup::Refused | Lookup::Failed => None,
         }
+    }
 
-        None
+    /// Like `get_password`, telling a refusal by the backend from a failed call.
+    pub async fn lookup_password(
+        &self,
+        id: &Identifier,
+        realm: &str,
+        username: &str,
+        algorithm: PasswordAlgorithm,
+    ) -> Lookup {
+        let Some(inner) = &self.0 else {
+            return Lookup::Failed;
+        };
+
+        use sdk::protos::PasswordAlgorithm;
+
+        let algorithm: PasswordAlgorithm = algorithm.into();
+
+        let response = inner
+            .client
+            .lock()
+            .await
+            .get_password(Request::new(GetTurnPasswordRequest {
+                id: Some(id.into()),
+                realm: realm.to_string(),
+                username: username.to_string(),
+                algorithm: algorithm as i32,
+            }))
+            .await;
+
+        let password = match response {
+            Ok(it) => it.into_inner().password,
+            Err(status) if is_refusal(status.code()) => return Lookup::Refused,
+            Err(_) => return Lookup::Failed,
+        };
+
+        let password = match algorithm {
+            PasswordAlgorithm::Md5 => password.try_into().ok().map(Password::Md5),
+            PasswordAlgorithm::Sha256 => password.try_into().ok().map(Password::Sha256),
+            PasswordAlgorithm::Unspecified => unreachable!(),
+        };
+
+        password.map_or(Lookup::Failed, Lookup::Found)
+    }
+}
+
+/// What the hooks backend answered to a password lookup.
+pub enum Lookup {
+    Found(Password),
+    /// The backend does not know the user, or refuses it.
+    Refused,
+    /// No answer about the user: the call failed, or the password was malformed.
+    Failed,
+}
+
+// Only NOT_FOUND is about the user; UNAUTHENTICATED or PERMISSION_DENIED may as well mean this
+// server's own access to the backend broke, which would then refuse everyone.
+fn is_refusal(code: tonic::Code) -> bool {
+    code == tonic::Code::NotFound
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_refusal;
+    use tonic::Code;
+
+    #[test]
+    fn only_not_found_is_a_refusal() {
+        assert!(is_refusal(Code::NotFound));
+
+        for code in [
+            Code::Unauthenticated,
+            Code::PermissionDenied,
+            Code::Unavailable,
+            Code::DeadlineExceeded,
+            Code::Internal,
+            Code::Unknown,
+            Code::Cancelled,
+            Code::ResourceExhausted,
+            Code::InvalidArgument,
+        ] {
+            assert!(!is_refusal(code), "{code:?}");
+        }
     }
 }
 

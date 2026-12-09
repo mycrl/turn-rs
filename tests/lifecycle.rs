@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -133,6 +133,7 @@ struct Client<'a, T: ServiceHandler = Handler> {
     service: &'a Service<T>,
     id: Identifier,
     user: &'static str,
+    realm: &'static str,
     nonce: String,
     password: Password,
     next_txid: u8,
@@ -152,6 +153,7 @@ impl<'a, T: ServiceHandler + Clone> Client<'a, T> {
             password: generate_password(user, PASS, REALM, PasswordAlgorithm::Md5),
             nonce: String::new(),
             next_txid: 0,
+            realm: REALM,
             service,
             user,
             id,
@@ -217,7 +219,7 @@ impl<'a, T: ServiceHandler + Clone> Client<'a, T> {
 
             if signed {
                 message.append::<UserName>(self.user);
-                message.append::<Realm>(REALM);
+                message.append::<Realm>(self.realm);
                 message.append::<Nonce>(&self.nonce);
             }
 
@@ -547,6 +549,131 @@ async fn allocate_retransmission_replays_the_response() {
         assert_eq!(again.relayed, first.relayed);
         assert_eq!(service.get_session_manager().allocated(), 1);
     }
+}
+
+// The real handler, recording why requests were refused.
+#[derive(Clone)]
+struct Recording {
+    inner: Handler,
+    failures: Arc<Mutex<Vec<AuthFailure>>>,
+    errors: Arc<Mutex<Vec<ErrorType>>>,
+}
+
+impl ServiceHandler for Recording {
+    fn get_password(
+        &self,
+        id: &Identifier,
+        username: &str,
+        algorithm: PasswordAlgorithm,
+    ) -> impl Future<Output = Option<Password>> + Send {
+        self.inner.get_password(id, username, algorithm)
+    }
+
+    fn on_auth_failure(&self, failure: AuthFailure) {
+        self.failures.lock().unwrap().push(failure);
+    }
+
+    fn on_error_response(&self, error: ErrorType) {
+        self.errors.lock().unwrap().push(error);
+    }
+}
+
+impl Recording {
+    // What was recorded since the last call.
+    fn take(&self) -> (Vec<AuthFailure>, Vec<ErrorType>) {
+        (
+            std::mem::take(&mut *self.failures.lock().unwrap()),
+            std::mem::take(&mut *self.errors.lock().unwrap()),
+        )
+    }
+}
+
+// The reason behind each refusal is reported, apart from the error code the client sees.
+#[tokio::test]
+async fn refused_requests_are_reported_by_reason() {
+    let recording = Recording {
+        inner: Handler::new(config(), Statistics::default()).await.unwrap(),
+        failures: Default::default(),
+        errors: Default::default(),
+    };
+    let service = Service::new(ServiceOptions {
+        realm: REALM.to_string(),
+        handler: recording.clone(),
+        interfaces: Vec::new(),
+        port_range: PortRange::default(),
+    });
+
+    async fn refused(client: &mut Client<'_, Recording>) -> Reply {
+        let params = Params {
+            transport: Some(UDP),
+            ..Default::default()
+        };
+
+        client.exchange(ALLOCATE_REQUEST, params, true).await
+    }
+
+    // The first request of every client is a plain challenge.
+    let mut client = Client::login(&service, identifier(9510)).await;
+    assert_eq!(
+        recording.take(),
+        (
+            vec![AuthFailure::NoIntegrity],
+            vec![ErrorType::Unauthorized]
+        )
+    );
+
+    let good = client.password;
+    client.password = generate_password(USER, "wrong", REALM, PasswordAlgorithm::Md5);
+    refused(&mut client).await;
+    client.password = good;
+    assert_eq!(
+        recording.take(),
+        (
+            vec![AuthFailure::BadIntegrity],
+            vec![ErrorType::Unauthorized]
+        )
+    );
+
+    client.realm = "elsewhere";
+    refused(&mut client).await;
+    client.realm = REALM;
+    assert_eq!(
+        recording.take(),
+        (vec![AuthFailure::WrongRealm], vec![ErrorType::Unauthorized])
+    );
+
+    let nonce = std::mem::replace(&mut client.nonce, "stale".to_string());
+    refused(&mut client).await;
+    client.nonce = nonce;
+    assert_eq!(
+        recording.take(),
+        (vec![AuthFailure::StaleNonce], vec![ErrorType::StaleNonce])
+    );
+
+    let mut nobody = Client::login_as(&service, identifier(9511), "nobody").await;
+    recording.take();
+    refused(&mut nobody).await;
+    assert_eq!(
+        recording.take(),
+        (
+            vec![AuthFailure::UnknownUser],
+            vec![ErrorType::Unauthorized]
+        )
+    );
+
+    // Another username on a 5-tuple that is allocated.
+    let mut holder = Client::login(&service, identifier(9512)).await;
+    assert_eq!(holder.allocate(None).await.method, ALLOCATE_RESPONSE);
+    let mut other = Client::login_as(&service, identifier(9512), OTHER).await;
+    recording.take();
+    refused(&mut other).await;
+    assert_eq!(
+        recording.take(),
+        (
+            vec![AuthFailure::WrongCredentials],
+            vec![ErrorType::WrongCredentials]
+        )
+    );
 }
 
 // The real handler, counting how often an allocation is announced.

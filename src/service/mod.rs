@@ -3,7 +3,10 @@ pub mod session;
 
 use std::{net::SocketAddr, sync::Arc};
 
-use crate::codec::{crypto::Password, message::attributes::PasswordAlgorithm};
+use crate::codec::{
+    crypto::Password,
+    message::attributes::{PasswordAlgorithm, error::ErrorType},
+};
 
 use self::{
     routing::Router,
@@ -32,6 +35,38 @@ pub struct InterfaceAddr {
     pub transport: Transport,
 }
 
+/// Why a request failed authentication, reported by `ServiceHandler::on_auth_failure`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthFailure {
+    /// No MESSAGE-INTEGRITY: the challenge every client's first request gets.
+    NoIntegrity,
+    /// USERNAME, REALM or NONCE missing, or a password algorithm the server did not offer.
+    BadRequest,
+    WrongRealm,
+    StaleNonce,
+    UnknownUser,
+    BadIntegrity,
+    /// A username other than the one the 5-tuple authenticated with.
+    WrongCredentials,
+    /// A REST username past its expiry, refused only on Allocate.
+    ExpiredCredentials,
+}
+
+impl AuthFailure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoIntegrity => "no-integrity",
+            Self::BadRequest => "bad-request",
+            Self::WrongRealm => "wrong-realm",
+            Self::StaleNonce => "stale-nonce",
+            Self::UnknownUser => "unknown-user",
+            Self::BadIntegrity => "bad-integrity",
+            Self::WrongCredentials => "wrong-credentials",
+            Self::ExpiredCredentials => "expired-credentials",
+        }
+    }
+}
+
 pub trait ServiceHandler: Send + Sync + 'static {
     fn get_password(
         &self,
@@ -49,6 +84,14 @@ pub trait ServiceHandler: Send + Sync + 'static {
     fn max_allocations_per_ip(&self) -> usize {
         0
     }
+
+    /// A request failed authentication; the error response follows.
+    #[allow(unused_variables)]
+    fn on_auth_failure(&self, failure: AuthFailure) {}
+
+    /// An error response is about to be sent.
+    #[allow(unused_variables)]
+    fn on_error_response(&self, error: ErrorType) {}
 
     /// Longest allocation lifetime granted, in seconds.
     fn max_lifetime(&self) -> u32 {

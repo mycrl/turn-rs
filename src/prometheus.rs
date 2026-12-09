@@ -9,7 +9,8 @@ use axum::{
 };
 
 use prometheus::{
-    Encoder, IntCounter, IntGauge, TextEncoder, register_int_counter, register_int_gauge,
+    Encoder, IntCounter, IntCounterVec, IntGauge, TextEncoder, register_int_counter,
+    register_int_counter_vec, register_int_gauge,
 };
 
 use crate::{
@@ -57,6 +58,12 @@ impl Counts<IntCounter> {
 /// Summarized metrics data for Global/TCP/UDP.
 pub struct Metrics {
     pub allocated: IntGauge,
+    /// Requests that failed authentication, by reason.
+    pub auth_failures: IntCounterVec,
+    /// Error responses sent, by STUN error code.
+    pub error_responses: IntCounterVec,
+    /// Packets dropped without an answer, by reason.
+    pub dropped_packets: IntCounterVec,
     pub total: Counts<IntCounter>,
     pub tcp: Counts<IntCounter>,
     pub udp: Counts<IntCounter>,
@@ -77,6 +84,21 @@ impl Metrics {
             allocated: register_int_gauge!(
                 "allocated",
                 "The number of allocated ports, count = 16383"
+            )?,
+            auth_failures: register_int_counter_vec!(
+                "auth_failures",
+                "Requests that failed authentication, by reason; every client's first request counts as no-integrity",
+                &["reason"]
+            )?,
+            error_responses: register_int_counter_vec!(
+                "error_responses",
+                "Error responses sent, by STUN error code",
+                &["code"]
+            )?,
+            dropped_packets: register_int_counter_vec!(
+                "dropped_packets",
+                "Packets dropped without an answer, by reason",
+                &["reason"]
             )?,
         })
     }

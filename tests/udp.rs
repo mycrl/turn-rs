@@ -23,6 +23,7 @@ async fn bind(addr: &str) -> Result<UdpServer> {
     UdpServer::bind(&ServerOptions {
         transport: Transport::Udp,
         idle_timeout: 30,
+        max_unauthenticated: 0,
         listen: addr,
         external: addr,
         ssl: None,

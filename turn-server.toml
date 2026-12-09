@@ -41,6 +41,14 @@ strict-allocate-mismatch = false
 max-lifetime = 3600
 #
 #
+# Most UDP sources, per UDP interface, that have not authenticated yet,
+# 0 for no limit. Packets of new sources beyond it are dropped (counted in
+# the `dropped_packets` metric); authenticated sources are never refused.
+# A source without an allocation frees its slot after `idle-timeout`.
+#
+max-unauthenticated-udp-sources = 0
+#
+#
 # turn server realm
 #
 # specify the domain where the server is located. for a single node,
@@ -164,6 +172,24 @@ mtu = 1500
 # Maximum number of channels for the hooks server.
 #
 # max-channel-size = 1024
+#
+#
+# Seconds a username the hooks server refused with gRPC NOT_FOUND is not
+# asked about again, 0 to ask every time. No other status is remembered. The
+# refusal then holds for every client, so the backend must answer NOT_FOUND
+# about the user, not about the client's address. A user created in the
+# backend meanwhile is refused until this runs out.
+#
+# unknown-user-ttl = 0
+#
+#
+# Most password lookups one client IP may send to the hooks server per
+# second, 0 for no limit. Beyond it the request is refused as unknown.
+# Clients behind one NAT share an address; an IPv6 /64 counts as one. Only
+# 10000 addresses are tracked at a time, and while that many are active
+# within a second, further ones go unmetered.
+#
+# max-lookups-per-ip = 0
 #
 #
 # ssl configuration

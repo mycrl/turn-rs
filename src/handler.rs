@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "api")]
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use crate::{
     codec::{
@@ -13,8 +13,14 @@ use crate::{
     statistics::Statistics,
 };
 
+#[cfg(feature = "prometheus")]
+use crate::{codec::message::attributes::error::ErrorType, service::AuthFailure};
+
 #[cfg(feature = "api")]
-use crate::api::{HooksEvent, RpcHooksService};
+use crate::{
+    api::{HooksEvent, Lookup, RpcHooksService},
+    lookup_guard::LookupGuard,
+};
 
 use anyhow::Result;
 
@@ -49,6 +55,8 @@ pub struct Handler {
     statistics: Statistics,
     #[cfg(feature = "api")]
     rpc: Arc<RpcHooksService>,
+    #[cfg(feature = "api")]
+    lookup_guard: Arc<LookupGuard>,
 }
 
 impl Handler {
@@ -59,6 +67,12 @@ impl Handler {
             rpc: RpcHooksService::new(&config).await?.into(),
             #[cfg(feature = "api")]
             statistics,
+            #[cfg(feature = "api")]
+            lookup_guard: LookupGuard::new(
+                config.hooks.as_ref().map_or(0, |it| it.unknown_user_ttl),
+                config.hooks.as_ref().map_or(0, |it| it.max_lookups_per_ip),
+            )
+            .into(),
             config,
         })
     }
@@ -75,6 +89,26 @@ impl ServiceHandler for Handler {
 
     fn max_lifetime(&self) -> u32 {
         self.config.server.max_lifetime
+    }
+
+    #[cfg(feature = "prometheus")]
+    fn on_auth_failure(&self, failure: AuthFailure) {
+        crate::prometheus::METRICS
+            .auth_failures
+            .with_label_values(&[failure.as_str()])
+            .inc();
+    }
+
+    #[cfg(feature = "prometheus")]
+    fn on_error_response(&self, error: ErrorType) {
+        // The STUN error code is the class in the high byte and the number in the low one.
+        let value = error as u16;
+        let code = (value >> 8) * 100 + (value & 0xff);
+
+        crate::prometheus::METRICS
+            .error_responses
+            .with_label_values(&[&code.to_string()])
+            .inc();
     }
 
     fn strict_allocate_mismatch(&self) -> bool {
@@ -135,10 +169,27 @@ impl ServiceHandler for Handler {
 
         #[cfg(feature = "api")]
         if self.config.auth.enable_hooks_auth {
-            return self
+            if !self
+                .lookup_guard
+                .admit(id.source.ip(), username, algorithm, Instant::now())
+            {
+                return None;
+            }
+
+            return match self
                 .rpc
-                .get_password(id, &self.config.server.realm, username, algorithm)
-                .await;
+                .lookup_password(id, &self.config.server.realm, username, algorithm)
+                .await
+            {
+                Lookup::Found(password) => Some(password),
+                Lookup::Refused => {
+                    self.lookup_guard
+                        .remember_unknown(username, algorithm, Instant::now());
+
+                    None
+                }
+                Lookup::Failed => None,
+            };
         }
 
         None

@@ -171,6 +171,18 @@ pub struct Server {
     ///
     #[serde(default = "Server::max_lifetime")]
     pub max_lifetime: u32,
+    ///
+    /// Most UDP sources, per UDP interface, that have not authenticated yet,
+    /// 0 for no limit.
+    ///
+    /// A source costs a task, a queue and a table entry from its first packet
+    /// until it authenticates or idles out, so forged sources can exhaust
+    /// memory. Packets of new sources beyond the limit are dropped; sources
+    /// already authenticated are never refused. Without an allocation a source
+    /// frees its slot after the interface's `idle-timeout`.
+    ///
+    #[serde(default)]
+    pub max_unauthenticated_udp_sources: usize,
 }
 
 impl Server {
@@ -226,6 +238,7 @@ impl Default for Server {
             max_allocations_per_ip: 0,
             strict_allocate_mismatch: false,
             max_lifetime: Self::max_lifetime(),
+            max_unauthenticated_udp_sources: 0,
         }
     }
 }
@@ -240,6 +253,29 @@ pub struct Hooks {
     pub ssl: Option<Ssl>,
     #[serde(default = "Hooks::timeout")]
     pub timeout: u32,
+    ///
+    /// Seconds a username the hook service refused is not asked about again,
+    /// 0 to ask every time.
+    ///
+    /// Only gRPC `NOT_FOUND` counts, as the SDK server answers for an unknown
+    /// user; no other status is remembered. The refusal then holds for every
+    /// client, so the backend must answer `NOT_FOUND` about the user, not about
+    /// the client's address. A user created in the backend meanwhile is
+    /// refused until this runs out.
+    ///
+    #[serde(default)]
+    pub unknown_user_ttl: u32,
+    ///
+    /// Most password lookups one client IP address may send to the hook
+    /// service per second, 0 for no limit.
+    ///
+    /// Beyond it the request is refused as unknown. Clients behind one NAT
+    /// share an address, so keep it well above what they need. An IPv6 /64
+    /// counts as one address. Only 10000 addresses are tracked at a time; while
+    /// that many are active within a second, further ones go unmetered.
+    ///
+    #[serde(default)]
+    pub max_lookups_per_ip: u32,
 }
 
 impl Hooks {

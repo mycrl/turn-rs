@@ -7,6 +7,11 @@ pub mod prometheus;
 pub mod codec;
 pub mod config;
 pub mod handler;
+
+// Only the hooks authentication uses it.
+#[cfg_attr(not(feature = "api"), allow(dead_code))]
+mod lookup_guard;
+
 pub mod server;
 pub mod service;
 pub mod statistics;
