@@ -153,3 +153,64 @@ async fn fd_exhaustion_does_not_stop_tls_listener() -> Result<()> {
     let _ = server.kill().await;
     res
 }
+
+// SIGHUP makes the server serve the certificate now on disk; one that fails to load is
+// logged and the current certificate stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_reloads_the_certificate() -> Result<()> {
+    let addr = "127.0.0.1:34786";
+
+    let dir = common::TempDir::new("tls-reload-test")?;
+    let (first, private_key, certificate_chain) = write_cert(dir.path())?;
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[server]\nrealm = \"test\"\n\n[[server.interfaces]]\ntransport = \"tcp\"\nlisten = \"{addr}\"\nexternal = \"{addr}\"\nidle-timeout = 30\n\n[server.interfaces.ssl]\nprivate-key = \"{private_key}\"\ncertificate-chain = \"{certificate_chain}\"\n\n[log]\nlevel = \"error\"\n"
+        ),
+    )?;
+
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_turn-server"))
+        .arg("--config")
+        .arg(&config)
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    let hangup = |pid: Option<u32>| {
+        std::process::Command::new("kill")
+            .args(["-HUP", &pid.unwrap().to_string()])
+            .status()
+    };
+
+    timeout(Duration::from_secs(10), async {
+        while tls_handshake(addr, &first).await.is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+
+    // Not before the signal.
+    let (second, _, _) = write_cert(dir.path())?;
+    assert!(tls_handshake(addr, &second).await.is_err());
+
+    assert!(hangup(server.id())?.success());
+    timeout(Duration::from_secs(5), async {
+        while tls_handshake(addr, &second).await.is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    assert!(tls_handshake(addr, &first).await.is_err());
+
+    // A broken file leaves the certificate in place, and the server running.
+    fs::write(&certificate_chain, "not a certificate")?;
+    assert!(hangup(server.id())?.success());
+    sleep(Duration::from_millis(500)).await;
+
+    assert!(server.try_wait()?.is_none(), "the server exited");
+    tls_handshake(addr, &second).await?;
+
+    Ok(())
+}

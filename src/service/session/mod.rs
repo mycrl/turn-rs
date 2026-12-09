@@ -577,6 +577,19 @@ where
             .await
     }
 
+    /// The password of `username` in its RFC 8265 processed form, see
+    /// `ServiceHandler::alternate_password`.
+    pub async fn alternate_password(
+        &self,
+        identifier: &Identifier,
+        username: &str,
+        algorithm: PasswordAlgorithm,
+    ) -> Option<Password> {
+        self.handler
+            .alternate_password(identifier, username, algorithm)
+            .await
+    }
+
     /// Record a request from `username` that passed its integrity check.
     ///
     /// Once allocated, the session only accepts the username it allocated with (RFC 8656 §5).

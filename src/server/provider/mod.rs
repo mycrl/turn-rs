@@ -4,7 +4,7 @@ pub mod udp;
 use std::{net::SocketAddr, task::Poll, time::Duration};
 
 use anyhow::{Result, anyhow};
-use tokio::time::interval;
+use tokio::{sync::watch, time::interval};
 
 use crate::{
     Service,
@@ -37,6 +37,8 @@ pub struct ServerOptions {
     /// Most UDP sources that have not authenticated yet; packets of new sources beyond it are
     /// dropped. 0 means no limit.
     pub max_unauthenticated: usize,
+    /// Reloads the TLS certificate whenever it changes (TCP interfaces with `ssl`).
+    pub reload: Option<watch::Receiver<u64>>,
 }
 
 pub trait ProviderServer: Sized + Send {
@@ -267,6 +269,7 @@ mod tests {
                 transport: Transport::Udp,
                 idle_timeout: 20,
                 max_unauthenticated: 0,
+                reload: None,
                 listen: addr,
                 external: addr,
                 ssl: None,
@@ -550,6 +553,7 @@ mod tests {
                 ServerOptions {
                     idle_timeout: IDLE_LIMIT,
                     max_unauthenticated,
+                    reload: None,
                     external: addr,
                     listen: addr,
                     ssl: None,

@@ -9,6 +9,7 @@ use std::{
 
 use bytes::{BufMut, BytesMut};
 use turn_server::{
+    Control,
     codec::{Error, message::attributes::address::IpFamily},
     config::{Auth, Config, Server},
     handler::Handler,
@@ -447,6 +448,74 @@ fn max_lifetime_outside_600_to_3600_is_rejected() {
             "max-lifetime {max_lifetime}"
         );
     }
+}
+
+// A static password that is not in the form RFC 8265 gives (OpaqueString) authenticates with the
+// key from its raw bytes, as the browsers compute it, and with the key from the processed form.
+#[tokio::test]
+async fn password_not_in_normal_form_works_raw_and_processed() {
+    // "é" as "e" and a combining accent; a no-break space.
+    const DECOMPOSED: &str = "pe\u{301}";
+    const NBSP: &str = "a\u{a0}b";
+
+    let mut config = config();
+    config
+        .auth
+        .static_credentials
+        .insert("nfd".to_string(), DECOMPOSED.to_string());
+    config
+        .auth
+        .static_credentials
+        .insert("nbsp".to_string(), NBSP.to_string());
+    let service = service(config).await;
+
+    for (port, user, password, accepted) in [
+        (9540, "nfd", DECOMPOSED, true),
+        (9541, "nfd", "p\u{e9}", true),
+        (9542, "nfd", "pe", false),
+        (9543, "nbsp", NBSP, true),
+        (9544, "nbsp", "a b", true),
+        (9545, "nbsp", "ab", false),
+    ] {
+        let mut client = Client::login_as(&service, identifier(port), user).await;
+        client.password = generate_password(user, password, REALM, PasswordAlgorithm::Md5);
+
+        let reply = client.allocate(None).await;
+        assert_eq!(
+            reply.method == ALLOCATE_RESPONSE,
+            accepted,
+            "{user} with {password:?}"
+        );
+    }
+}
+
+// A draining server refuses only new allocations; the running one is renewed as always.
+#[tokio::test]
+async fn draining_refuses_new_allocations_only() {
+    let control = Control::default();
+    let service = Service::new(ServiceOptions {
+        realm: REALM.to_string(),
+        handler: Handler::new(config(), Statistics::default())
+            .await
+            .unwrap()
+            .with_control(&control),
+        interfaces: Vec::new(),
+        port_range: PortRange::default(),
+    });
+
+    let mut running = Client::login(&service, identifier(9520)).await;
+    assert_eq!(running.allocate(None).await.method, ALLOCATE_RESPONSE);
+
+    control.drain();
+
+    let mut late = Client::login(&service, identifier(9521)).await;
+    let reply = late.allocate(None).await;
+    assert_eq!(reply.method, ALLOCATE_ERROR);
+    assert_eq!(reply.error, Some(ErrorType::InsufficientCapacity));
+
+    assert_eq!(running.refresh(None).await.method, REFRESH_RESPONSE);
+    assert_eq!(running.allocate(None).await.method, ALLOCATE_RESPONSE);
+    assert_eq!(service.get_session_manager().allocated(), 1);
 }
 
 fn assert_quota_reached(reply: &Reply) {

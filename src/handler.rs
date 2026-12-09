@@ -5,10 +5,11 @@ use std::{sync::Arc, time::Instant};
 
 use crate::{
     codec::{
-        crypto::{Password, generate_password, static_auth_secret},
+        crypto::{Password, generate_password, opaque_string, static_auth_secret},
         message::attributes::PasswordAlgorithm,
     },
     config::Config,
+    control::Control,
     service::{ServiceHandler, session::Identifier},
     statistics::Statistics,
 };
@@ -23,6 +24,7 @@ use crate::{
 };
 
 use anyhow::Result;
+use tokio::sync::watch;
 
 #[cfg(feature = "api")]
 use sdk::protos::{
@@ -51,6 +53,7 @@ impl Into<sdk::protos::Identifier> for &Identifier {
 #[derive(Clone)]
 pub struct Handler {
     config: Config,
+    drain: watch::Receiver<bool>,
     #[cfg(feature = "api")]
     statistics: Statistics,
     #[cfg(feature = "api")]
@@ -63,6 +66,7 @@ impl Handler {
     #[allow(unused_variables)]
     pub async fn new(config: Config, statistics: Statistics) -> Result<Self> {
         Ok(Self {
+            drain: watch::channel(false).1,
             #[cfg(feature = "api")]
             rpc: RpcHooksService::new(&config).await?.into(),
             #[cfg(feature = "api")]
@@ -78,7 +82,19 @@ impl Handler {
     }
 }
 
+impl Handler {
+    /// Follow `control` to know when the server is draining.
+    pub fn with_control(mut self, control: &Control) -> Self {
+        self.drain = control.drain_receiver();
+        self
+    }
+}
+
 impl ServiceHandler for Handler {
+    fn draining(&self) -> bool {
+        *self.drain.borrow()
+    }
+
     fn max_allocations_per_user(&self) -> usize {
         self.config.server.max_allocations_per_user
     }
@@ -130,6 +146,25 @@ impl ServiceHandler for Handler {
             .unwrap_or(0);
 
         rest_username_expired(username, now)
+    }
+
+    // Only a static password is plaintext here; REST secrets and hook answers are ready keys.
+    async fn alternate_password(
+        &self,
+        _: &Identifier,
+        username: &str,
+        algorithm: PasswordAlgorithm,
+    ) -> Option<Password> {
+        let password = self.config.auth.static_credentials.get(username)?;
+        let realm = &self.config.server.realm;
+
+        if password.is_ascii() && realm.is_ascii() {
+            return None;
+        }
+
+        let (password, realm) = (opaque_string(password), opaque_string(realm));
+
+        Some(generate_password(username, &password, &realm, algorithm))
     }
 
     async fn get_password(

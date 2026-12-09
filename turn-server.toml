@@ -49,6 +49,15 @@ max-lifetime = 3600
 max-unauthenticated-udp-sources = 0
 #
 #
+# Seconds a draining server waits for running allocations to end before it
+# stops, 0 to stop at once. It drains on SIGTERM or SIGINT: new allocations
+# get 508 (Insufficient Capacity) while the running ones carry on. A second
+# signal stops it at once. The service manager's stop timeout (systemd
+# TimeoutStopSec, `docker stop --time`) must be at least this long.
+#
+drain-timeout = 0
+#
+#
 # turn server realm
 #
 # specify the domain where the server is located. for a single node,

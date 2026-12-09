@@ -183,6 +183,17 @@ pub struct Server {
     ///
     #[serde(default)]
     pub max_unauthenticated_udp_sources: usize,
+    ///
+    /// Seconds a draining server waits for running allocations to end before
+    /// it stops, 0 to stop at once.
+    ///
+    /// The server drains on SIGTERM or SIGINT: new allocations get 508
+    /// (Insufficient Capacity) while the running ones carry on. A second
+    /// signal stops it at once. The service manager's stop timeout must be at
+    /// least this long.
+    ///
+    #[serde(default)]
+    pub drain_timeout: u32,
 }
 
 impl Server {
@@ -239,6 +250,7 @@ impl Default for Server {
             strict_allocate_mismatch: false,
             max_lifetime: Self::max_lifetime(),
             max_unauthenticated_udp_sources: 0,
+            drain_timeout: 0,
         }
     }
 }

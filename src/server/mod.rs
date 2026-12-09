@@ -4,7 +4,7 @@ mod buffer;
 mod switch;
 
 use anyhow::Result;
-use tokio::task::JoinSet;
+use tokio::{sync::watch, task::JoinSet};
 
 use self::switch::Switch;
 use crate::{
@@ -16,6 +16,17 @@ use crate::{
 };
 
 pub async fn start_server(config: Config, service: Service, statistics: Statistics) -> Result<()> {
+    start_server_with(config, service, statistics, None).await
+}
+
+/// `start_server`, reloading the TLS certificates of the TCP interfaces whenever `reload`
+/// changes.
+pub async fn start_server_with(
+    config: Config,
+    service: Service,
+    statistics: Statistics,
+    reload: Option<watch::Receiver<u64>>,
+) -> Result<()> {
     let switch = Switch::default();
 
     let mut servers = JoinSet::new();
@@ -33,6 +44,7 @@ pub async fn start_server(config: Config, service: Service, statistics: Statisti
                         transport: Transport::Udp,
                         idle_timeout,
                         max_unauthenticated: config.server.max_unauthenticated_udp_sources,
+                        reload: None,
                         ssl: None,
                         external,
                         listen,
@@ -54,6 +66,7 @@ pub async fn start_server(config: Config, service: Service, statistics: Statisti
                         transport: Transport::Tcp,
                         idle_timeout,
                         max_unauthenticated: 0,
+                        reload: reload.clone(),
                         external,
                         listen,
                         mtu: 0,

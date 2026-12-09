@@ -94,6 +94,63 @@ pub fn fingerprint(bytes: &[u8]) -> u32 {
     crc32fast::hash(bytes) ^ 0x5354_554e
 }
 
+/// The OpaqueString profile of RFC 8265 as far as it changes a string: non-ASCII spaces become
+/// a space, then Unicode normalization form C. Characters the profile prohibits are kept.
+///
+/// ```
+/// use turn_server::codec::crypto::opaque_string;
+///
+/// assert_eq!(opaque_string("pass word"), "pass word");
+/// assert_eq!(opaque_string("a\u{a0}b"), "a b");
+/// ```
+pub fn opaque_string(input: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+
+    input
+        .chars()
+        .map(|it| if is_non_ascii_space(it) { ' ' } else { it })
+        .nfc()
+        .collect()
+}
+
+// The Unicode space separators (category Zs) other than the ASCII space.
+fn is_non_ascii_space(it: char) -> bool {
+    matches!(
+        it,
+        '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opaque_string;
+
+    #[test]
+    fn ascii_is_unchanged() {
+        assert_eq!(opaque_string("user: pass-word!"), "user: pass-word!");
+    }
+
+    #[test]
+    fn a_non_ascii_space_becomes_a_space() {
+        assert_eq!(opaque_string("a\u{a0}b\u{2003}c\u{3000}d"), "a b c d");
+    }
+
+    #[test]
+    fn it_composes_canonically() {
+        assert_eq!(opaque_string("e\u{301}"), "\u{e9}");
+    }
+
+    // OpaqueString is NFC, not the NFKC of SASLprep: nothing is folded to its compatibility form
+    // and nothing is dropped.
+    #[test]
+    fn compatibility_forms_stay() {
+        assert_eq!(
+            opaque_string("\u{aa}\u{2168}\u{ad}"),
+            "\u{aa}\u{2168}\u{ad}"
+        );
+    }
+}
+
 /// generate create long term credential.
 ///
 /// > key = MD5(username ":" OpaqueString(realm) ":" OpaqueString(password))

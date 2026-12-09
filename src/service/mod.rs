@@ -85,6 +85,21 @@ pub trait ServiceHandler: Send + Sync + 'static {
         0
     }
 
+    /// The password of `username` as RFC 8265 (OpaqueString) processing gives it, for a request
+    /// whose integrity did not verify with `get_password`; `None` when it would be the same.
+    ///
+    /// Clients differ here: browsers hash the raw bytes of a password, strict ones the processed
+    /// form, so a non-ASCII password has two keys.
+    #[allow(unused_variables)]
+    fn alternate_password(
+        &self,
+        id: &Identifier,
+        username: &str,
+        algorithm: PasswordAlgorithm,
+    ) -> impl Future<Output = Option<Password>> + Send {
+        async { None }
+    }
+
     /// A request failed authentication; the error response follows.
     #[allow(unused_variables)]
     fn on_auth_failure(&self, failure: AuthFailure) {}
@@ -92,6 +107,11 @@ pub trait ServiceHandler: Send + Sync + 'static {
     /// An error response is about to be sent.
     #[allow(unused_variables)]
     fn on_error_response(&self, error: ErrorType) {}
+
+    /// Whether the server is draining: a new allocation is refused, the running ones go on.
+    fn draining(&self) -> bool {
+        false
+    }
 
     /// Longest allocation lifetime granted, in seconds.
     fn max_lifetime(&self) -> u32 {

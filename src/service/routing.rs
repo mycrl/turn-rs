@@ -145,9 +145,17 @@ where
             return Err(self.fail(AuthFailure::UnknownUser, ErrorType::Unauthorized));
         };
 
-        if self.payload.verify(&password).is_err() {
+        let password = if self.payload.verify(&password).is_ok() {
+            password
+        } else if let Some(alternate) = manager
+            .alternate_password(&self.state.id, username, algorithm)
+            .await
+            && self.payload.verify(&alternate).is_ok()
+        {
+            alternate
+        } else {
             return Err(self.fail(AuthFailure::BadIntegrity, ErrorType::Unauthorized));
-        }
+        };
 
         manager
             .authenticate(&self.state.id, username, password)
@@ -456,6 +464,11 @@ where
     );
 
     let held = req.state.manager.has_allocation(&req.state.id);
+
+    if !held && req.state.handler.draining() {
+        return reject_signed(req, ErrorType::InsufficientCapacity, &password);
+    }
+
     let port = match req
         .state
         .manager

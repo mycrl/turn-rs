@@ -37,6 +37,7 @@ aws-lc-rs = { version = "1.16", features = ["prebuilt-nasm"] }
 md-5 = "0.10"
 crc32fast = "1.5"
 rand = "0.9"
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 criterion = { version = "0.7", features = ["async_tokio"] }

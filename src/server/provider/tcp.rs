@@ -4,6 +4,9 @@ use std::{io::ErrorKind, net::SocketAddr, task::Poll, time::Duration};
 use std::sync::Arc;
 
 #[cfg(feature = "ssl")]
+use parking_lot::RwLock;
+
+#[cfg(feature = "ssl")]
 use tokio::{task::JoinSet, time::timeout};
 
 use anyhow::{Result, anyhow};
@@ -23,6 +26,9 @@ use tokio_rustls::{
     },
     server::TlsStream,
 };
+
+#[cfg(feature = "ssl")]
+use crate::config::Ssl;
 
 use crate::{
     codec::Decoder,
@@ -107,6 +113,19 @@ impl ProviderStream for TcpSession {
     }
 }
 
+#[cfg(feature = "ssl")]
+fn load_acceptor(ssl: &Ssl) -> Result<TlsAcceptor> {
+    Ok(TlsAcceptor::from(Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                CertificateDer::pem_file_iter(ssl.certificate_chain.clone())?
+                    .collect::<Result<Vec<_>, _>>()?,
+                PrivateKeyDer::from_pem_file(ssl.private_key.clone())?,
+            )?,
+    )))
+}
+
 // Bounds how long a client may hold a connection before finishing the handshake.
 #[cfg(feature = "ssl")]
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -114,8 +133,9 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct TcpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
+    // Shared with the task that reloads the certificate.
     #[cfg(feature = "ssl")]
-    acceptor: Option<TlsAcceptor>,
+    acceptor: Option<Arc<RwLock<TlsAcceptor>>>,
     #[cfg(feature = "ssl")]
     handshakes: JoinSet<Option<(TlsStream<TcpStream>, SocketAddr)>>,
     accept_paused_until: Option<Instant>,
@@ -127,15 +147,31 @@ impl ProviderServer for TcpServer {
     async fn bind(options: &ServerOptions) -> Result<Self> {
         #[cfg(feature = "ssl")]
         let acceptor = if let Some(ssl) = &options.ssl {
-            Some(TlsAcceptor::from(Arc::new(
-                ServerConfig::builder()
-                    .with_no_client_auth()
-                    .with_single_cert(
-                        CertificateDer::pem_file_iter(ssl.certificate_chain.clone())?
-                            .collect::<Result<Vec<_>, _>>()?,
-                        PrivateKeyDer::from_pem_file(ssl.private_key.clone())?,
-                    )?,
-            )))
+            let acceptor = Arc::new(RwLock::new(load_acceptor(ssl)?));
+
+            if let Some(mut reload) = options.reload.clone() {
+                let (acceptor, ssl) = (acceptor.clone(), ssl.clone());
+
+                tokio::spawn(async move {
+                    while reload.changed().await.is_ok() {
+                        match load_acceptor(&ssl) {
+                            Ok(it) => {
+                                *acceptor.write() = it;
+
+                                log::info!(
+                                    "tls certificate reloaded: certificate-chain={}",
+                                    ssl.certificate_chain
+                                );
+                            }
+                            Err(e) => log::error!(
+                                "tls certificate reload failed, keeping the current one: err={e}"
+                            ),
+                        }
+                    }
+                });
+            }
+
+            Some(acceptor)
         } else {
             None
         };
@@ -158,7 +194,7 @@ impl ProviderServer for TcpServer {
         // Handshakes run in their own tasks so a client that stalls mid-handshake
         // cannot block the listener from accepting other connections.
         #[cfg(feature = "ssl")]
-        if let Some(acceptor) = self.acceptor.clone() {
+        if let Some(acceptor) = self.acceptor.as_ref().map(|it| it.read().clone()) {
             let paused_until = self.accept_paused_until;
 
             tokio::select! {
