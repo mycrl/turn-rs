@@ -198,3 +198,26 @@ async fn oversized_datagram_does_not_stop_server() -> Result<()> {
 
     Ok(())
 }
+
+// A datagram over the UDP limit (e.g. a big frame relayed from a TCP client) costs only itself:
+// failing to send it must not end the receiver's session.
+#[tokio::test]
+async fn oversized_write_is_dropped_not_fatal() -> Result<()> {
+    let addr = "127.0.0.1:35202";
+    let mut server = bind(addr).await?;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+    client.send_to(&[1u8; 20], addr).await?;
+
+    let mut session = accept(&mut server).await?;
+    session.read().await?;
+
+    session.write(&vec![9u8; 70_000]).await?;
+    session.write(&[2u8; 20]).await?;
+
+    let mut buffer = [0u8; 100];
+    let size = timeout(Duration::from_secs(2), client.recv(&mut buffer)).await??;
+    assert_eq!(&buffer[..size], &[2u8; 20]);
+
+    Ok(())
+}

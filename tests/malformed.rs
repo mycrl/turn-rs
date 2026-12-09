@@ -1,3 +1,4 @@
+use bytes::BytesMut;
 use proptest::{collection::vec, prelude::*};
 use turn_server::prelude::*;
 
@@ -116,4 +117,16 @@ proptest! {
         let _ = Decoder::message_size(&data, false);
         let _ = Decoder::message_size(&data, true);
     }
+}
+
+#[test]
+fn message_too_long_for_the_length_field_is_refused() {
+    let transaction_id = [1u8; 12];
+    let data = vec![0u8; 65_000];
+    let mut bytes = BytesMut::new();
+
+    let mut message = MessageEncoder::new(DATA_INDICATION, &transaction_id, &mut bytes);
+    message.append::<Data>(&data);
+    message.append::<Data>(&data[..1000]);
+    assert!(message.flush(None).is_err());
 }

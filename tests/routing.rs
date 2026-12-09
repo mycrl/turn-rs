@@ -1,7 +1,11 @@
 use std::net::SocketAddr;
 
 use bytes::BytesMut;
-use turn_server::{codec::crypto::hmac_sha1, prelude::*, service::routing::RouteResult};
+use turn_server::{
+    codec::{crypto::hmac_sha1, message::attributes::address::IpFamily},
+    prelude::*,
+    service::routing::RouteResult,
+};
 
 const REALM: &str = "test";
 const SERVER: &str = "127.0.0.1:3478";
@@ -291,11 +295,13 @@ async fn stale_nonce_gets_438_with_a_fresh_nonce() {
         None
     );
 
+    // Keep the allocation alive across the jump, so the reaper cannot remove it meanwhile.
     let old = current_nonce(&service, &id);
-    service
-        .get_session_manager()
-        .advance_clock(NONCE_LIFETIME + 1);
-    service.get_session_manager().refresh(&id, 600);
+    let manager = service.get_session_manager();
+    for step in [NONCE_LIFETIME / 2, NONCE_LIFETIME / 2 + 1] {
+        manager.refresh(&id, 3600);
+        manager.advance_clock(step);
+    }
 
     // The client still holds the old nonce.
     let request = signed_as(
@@ -811,4 +817,106 @@ async fn attributes_after_message_integrity_sha256_are_ignored() {
 
     // Without an allocation, a counted peer would give 437; an ignored one leaves none, so 400.
     assert_eq!(route(&service, id, &request).await.error(), Some(400));
+}
+
+#[tokio::test]
+async fn relayed_data_comes_from_the_advertised_relayed_address() {
+    const SERVER6: &str = "[::1]:3478";
+
+    let service = Service::new(ServiceOptions {
+        port_range: PortRange::default(),
+        realm: REALM.to_string(),
+        interfaces: [SERVER, SERVER6]
+            .map(|it| InterfaceAddr {
+                addr: it.parse().unwrap(),
+                external: it.parse().unwrap(),
+                transport: Transport::Udp,
+            })
+            .to_vec(),
+        handler: Handler,
+    });
+
+    // A reaches the server over IPv6 and asks for an IPv4 relayed address.
+    let a = Identifier {
+        source: "[::1]:9000".parse().unwrap(),
+        external: SERVER6.parse().unwrap(),
+        interface: SERVER6.parse().unwrap(),
+        transport: Transport::Udp,
+    };
+    let b = identifier(8081);
+
+    let mut relayed = Vec::new();
+    for (id, family) in [(a, IpFamily::V4), (b, IpFamily::V4)] {
+        let request = signed(&service, &id, ALLOCATE_REQUEST, |message| {
+            message.append::<RequestedTransport>(RequestedTransport::Udp);
+            message.append::<RequestedAddressFamily>(family);
+        });
+
+        let response = route(&service, id, &request).await;
+        let mut decoder = Decoder::default();
+        let message = decoder
+            .decode(&response.bytes)
+            .unwrap()
+            .into_message()
+            .unwrap();
+        relayed.push(message.get::<XorRelayedAddress>().unwrap());
+    }
+
+    let (a_relay, b_relay) = (relayed[0], relayed[1]);
+    assert!(a_relay.is_ipv4());
+
+    let manager = service.get_session_manager();
+    manager.create_permission(&a, &[b_relay]).unwrap();
+    manager.create_permission(&b, &[a_relay]).unwrap();
+
+    let transaction_id: [u8; 12] = rand::random();
+    let mut request = BytesMut::new();
+    {
+        let mut message = MessageEncoder::new(SEND_INDICATION, &transaction_id, &mut request);
+        message.append::<XorPeerAddress>(b_relay);
+        message.append::<Data>(&[1, 2, 3]);
+        message.flush(None).unwrap();
+    }
+
+    let response = route(&service, a, &request).await;
+    assert_eq!(response.result.and_then(|it| it.relay), Some(b));
+
+    let mut decoder = Decoder::default();
+    let message = decoder
+        .decode(&response.bytes)
+        .unwrap()
+        .into_message()
+        .unwrap();
+    assert_eq!(message.get::<XorPeerAddress>(), Some(a_relay));
+}
+
+#[tokio::test]
+async fn repeated_allocate_extends_the_allocation_it_returns() {
+    let service = service();
+    let id = identifier(8080);
+    let manager = service.get_session_manager();
+
+    let expires = || match manager.get_session(&id).get_ref() {
+        Some(Session::Authenticated { expires, .. }) => *expires,
+        _ => 0,
+    };
+
+    assert_eq!(
+        route(&service, id, &allocate_request(&service, &id))
+            .await
+            .error(),
+        None
+    );
+    let first = expires();
+
+    manager.advance_clock(500);
+
+    // A new transaction, as from a restarted client; not strict, so it gets the allocation.
+    assert_eq!(
+        route(&service, id, &allocate_request(&service, &id))
+            .await
+            .error(),
+        None
+    );
+    assert!(expires() >= first + 500, "{first} -> {}", expires());
 }

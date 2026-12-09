@@ -1,10 +1,13 @@
 use std::{collections::HashMap, fs::read_to_string, net::SocketAddr, str::FromStr};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
-use crate::service::{InterfaceAddr, Transport, session::ports::PortRange};
+use crate::service::{
+    InterfaceAddr, Transport,
+    session::{DEFAULT_SESSION_LIFETIME, MAX_SESSION_LIFETIME, ports::PortRange},
+};
 
 /// SSL configuration
 ///
@@ -149,6 +152,25 @@ pub struct Server {
     ///
     #[serde(default)]
     pub max_allocations_per_ip: usize,
+    ///
+    /// Answer an Allocate with a new transaction ID on a held allocation
+    /// with 437 (Allocation Mismatch), as RFC 8656 requires.
+    ///
+    /// Off by default: the allocation is then returned as it is, so a
+    /// client restarting on the same 5-tuple is not locked out until the old
+    /// allocation's lifetime runs out. A retransmission always gets the first
+    /// response again.
+    ///
+    #[serde(default)]
+    pub strict_allocate_mismatch: bool,
+    ///
+    /// Longest allocation lifetime granted, in seconds, from 600 to 3600.
+    ///
+    /// A client asking for more gets this; a client asking for less than the
+    /// 600 s default still gets 600.
+    ///
+    #[serde(default = "Server::max_lifetime")]
+    pub max_lifetime: u32,
 }
 
 impl Server {
@@ -187,6 +209,10 @@ impl Server {
     fn max_threads() -> usize {
         num_cpus::get()
     }
+
+    fn max_lifetime() -> u32 {
+        MAX_SESSION_LIFETIME as u32
+    }
 }
 
 impl Default for Server {
@@ -198,6 +224,8 @@ impl Default for Server {
             max_threads: Self::max_threads(),
             max_allocations_per_user: 0,
             max_allocations_per_ip: 0,
+            strict_allocate_mismatch: false,
+            max_lifetime: Self::max_lifetime(),
         }
     }
 }
@@ -449,8 +477,20 @@ impl Config {
     /// default configuration is used.
     ///
     pub fn load() -> Result<Self> {
-        Ok(toml::from_str::<Self>(&read_to_string(
-            &Cli::parse().config,
-        )?)?)
+        let config = toml::from_str::<Self>(&read_to_string(&Cli::parse().config)?)?;
+        config.validate()?;
+
+        Ok(config)
+    }
+
+    /// Reject values the server cannot honour.
+    pub fn validate(&self) -> Result<()> {
+        let max_lifetime = self.server.max_lifetime;
+        if !(DEFAULT_SESSION_LIFETIME as u32..=MAX_SESSION_LIFETIME as u32).contains(&max_lifetime)
+        {
+            bail!("server.max-lifetime must be from 600 to 3600, got {max_lifetime}");
+        }
+
+        Ok(())
     }
 }

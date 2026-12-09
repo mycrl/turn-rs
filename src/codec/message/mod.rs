@@ -193,6 +193,17 @@ impl<'a> MessageEncoder<'a> {
     /// assert_eq!(&buf[..], &result);
     /// ```
     pub fn flush(&mut self, password: Option<&Password>) -> Result<(), Error> {
+        // The length field is 16 bits; refuse rather than write a truncated length.
+        let trailer = match password {
+            Some(Password::Md5(_)) => 24 + 8,
+            Some(Password::Sha256(_)) => 36 + 8,
+            None => 0,
+        };
+
+        if self.bytes.len() - 20 + trailer > u16::MAX as usize {
+            return Err(Error::InvalidInput);
+        }
+
         // write attribute list size.
         self.set_len(self.bytes.len() - 20);
 

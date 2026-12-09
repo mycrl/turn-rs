@@ -60,13 +60,9 @@ impl ProviderStream for TcpSession {
     async fn read(&mut self) -> Result<Buffer> {
         loop {
             if self.buffer.len() >= 4 {
+                // The 16-bit length field bounds a frame to 65555 bytes, so only a header that is
+                // neither STUN nor ChannelData fails here.
                 let size = Decoder::message_size(&self.buffer[..4], true)?;
-                if size > Buffer::MAX_MESSAGE_SIZE {
-                    return Err(anyhow!(
-                        "message size {} exceeds the maximum allowed size",
-                        size
-                    ));
-                }
 
                 if self.buffer.len() >= size {
                     let mut message = Buffer::with_capacity(size);

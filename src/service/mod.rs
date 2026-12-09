@@ -50,6 +50,17 @@ pub trait ServiceHandler: Send + Sync + 'static {
         0
     }
 
+    /// Longest allocation lifetime granted, in seconds.
+    fn max_lifetime(&self) -> u32 {
+        session::MAX_SESSION_LIFETIME as u32
+    }
+
+    /// Whether an Allocate with a new transaction ID on a held allocation gets 437 (RFC 8656
+    /// §7.2) instead of the allocation as it is.
+    fn strict_allocate_mismatch(&self) -> bool {
+        false
+    }
+
     /// Whether `username` may no longer allocate. Only Allocate checks it, so running calls
     /// keep their allocation.
     #[allow(unused_variables)]

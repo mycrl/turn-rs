@@ -25,6 +25,22 @@ max-allocations-per-user = 0
 max-allocations-per-ip = 0
 #
 #
+# Answer an Allocate with a new transaction ID on a held allocation
+# with 437 (Allocation Mismatch), as RFC 8656 requires. Off, the
+# allocation is returned as it is, so a client restarting on the same
+# 5-tuple is not locked out until the old lifetime runs out. A
+# retransmission always gets the first response again.
+#
+strict-allocate-mismatch = false
+#
+#
+# Longest allocation lifetime granted, in seconds, from 600 to 3600.
+# A client asking for more gets this; asking for less than the 600 s
+# default still gets 600.
+#
+max-lifetime = 3600
+#
+#
 # turn server realm
 #
 # specify the domain where the server is located. for a single node,

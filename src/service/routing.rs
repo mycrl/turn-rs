@@ -8,18 +8,19 @@ use super::{
     session::{BindError, Identifier, Relay, SessionManager},
 };
 
-use crate::{
-    codec::{
-        DecodeResult, Decoder,
-        channel_data::ChannelData,
-        crypto::Password,
-        message::{
-            Message, MessageEncoder,
-            attributes::{address::IpAddrExt, error::ErrorType, *},
-            methods::*,
+use crate::codec::{
+    DecodeResult, Decoder,
+    channel_data::ChannelData,
+    crypto::Password,
+    message::{
+        Message, MessageEncoder,
+        attributes::{
+            address::{IpAddrExt, IpFamily},
+            error::ErrorType,
+            *,
         },
+        methods::*,
     },
-    service::Transport,
 };
 
 struct Request<'a, 'b, T, M>
@@ -365,53 +366,14 @@ async fn allocate<T>(req: Request<'_, '_, T, Message<'_>>) -> Option<RouteResult
 where
     T: ServiceHandler,
 {
-    let xor_relayed_ip = {
-        let mut ip = req.state.id.external.ip();
-
-        let request_transport = if let Some(it) = req.payload.get::<RequestedTransport>() {
-            match it {
-                RequestedTransport::Tcp => Transport::Tcp,
-                RequestedTransport::Udp => Transport::Udp,
-            }
-        } else {
-            return reject(req, ErrorType::BadRequest);
-        };
-
-        let request_family = req
-            .payload
-            .get::<RequestedAddressFamily>()
-            .unwrap_or_else(|| ip.family());
-
-        // If the requested transport protocol or address family does not match the
-        // address assigned by the server, a different address must be selected.
-        // Both conditions must be checked independently: even when request_family
-        // is present, a transport mismatch also requires selecting a new interface.
-        if request_transport != req.state.id.transport || request_family != ip.family() {
-            if let Some(addr) = req
-                .state
-                .interfaces
-                .iter()
-                .filter(|addr| {
-                    addr.transport == request_transport
-                        && addr.external.ip().family() == request_family
-                })
-                .choose(&mut rand::rng())
-            {
-                ip = addr.external.ip();
-            } else {
-                return reject(
-                    req,
-                    if request_family != ip.family() {
-                        ErrorType::AddressFamilyNotSupported
-                    } else {
-                        ErrorType::UnsupportedTransportAddress
-                    },
-                );
-            }
-        }
-
-        ip
+    // The relay is UDP whatever the client's connection is, so only the protocol number matters;
+    // the three bytes after it are reserved and ignored on receipt.
+    let protocol = match req.payload.get_for_type(AttributeType::RequestedTransport) {
+        Some(&[protocol, _, _, _]) => protocol,
+        _ => return reject(req, ErrorType::BadRequest),
     };
+
+    let requested_family = req.payload.get::<RequestedAddressFamily>();
 
     let (username, password) = match req.verify().await {
         Ok(it) => it,
@@ -427,19 +389,88 @@ where
         return reject(req, ErrorType::Unauthorized);
     }
 
-    let lifetime = super::session::clamp_lifetime(req.payload.get::<Lifetime>());
+    // A retransmission gets the first response again; any other Allocate finds the 5-tuple in use.
+    match req
+        .state
+        .manager
+        .allocation_replay(&req.state.id, req.payload.transaction_id())
+    {
+        super::session::AllocateReplay::Fresh => {}
+        super::session::AllocateReplay::Retransmission(response) => {
+            req.response_buffer.clear();
+            req.response_buffer.extend_from_slice(&response);
 
-    let Ok(port) = req
+            return Some(RouteResult {
+                method: Some(ALLOCATE_RESPONSE),
+                relay: None,
+            });
+        }
+        super::session::AllocateReplay::Mismatch
+            if req.state.handler.strict_allocate_mismatch() =>
+        {
+            return reject_signed(req, ErrorType::AllocationMismatch, &password);
+        }
+        // Not strict: return the allocation as it is, so a restarted client is not locked out.
+        super::session::AllocateReplay::Mismatch => {}
+    }
+
+    // 17 is UDP; TCP relaying (RFC 6062) is not supported.
+    if protocol != 17 {
+        return reject_signed(req, ErrorType::UnsupportedTransportAddress, &password);
+    }
+
+    // IPv4 unless the client asks otherwise. A server without an IPv4 address has none to give
+    // for that default, so it hands out its own address instead.
+    let family = requested_family.unwrap_or(IpFamily::V4);
+    let connection_ip = req.state.id.external.ip();
+    let Some(xor_relayed_ip) = Some(connection_ip)
+        .filter(|ip| ip.family() == family)
+        .or_else(|| {
+            req.state
+                .interfaces
+                .iter()
+                .map(|addr| addr.external.ip())
+                .filter(|ip| ip.family() == family)
+                .choose(&mut rand::rng())
+        })
+        .or_else(|| requested_family.is_none().then_some(connection_ip))
+    else {
+        return reject_signed(req, ErrorType::AddressFamilyNotSupported, &password);
+    };
+
+    let lifetime = super::session::clamp_lifetime_within(
+        req.payload.get::<Lifetime>(),
+        req.state.handler.max_lifetime(),
+    );
+
+    let held = req.state.manager.has_allocation(&req.state.id);
+    let port = match req
         .state
         .manager
         .try_allocate(&req.state.id, Some(lifetime))
-    else {
-        return reject_signed(req, ErrorType::AllocationQuotaReached, &password);
+    {
+        Ok(port) => port,
+        Err(super::session::AllocateError::NoPorts) => {
+            return reject_signed(req, ErrorType::InsufficientCapacity, &password);
+        }
+        Err(_) => return reject_signed(req, ErrorType::AllocationQuotaReached, &password),
     };
 
-    req.state
-        .handler
-        .on_allocated(&req.state.id, username, port);
+    let xor_relayed_ip = req.state.manager.relayed_ip(&req.state.id, xor_relayed_ip);
+
+    // A held allocation is extended like a Refresh, so the LIFETIME answered is true.
+    if held {
+        req.state
+            .manager
+            .refresh_allocation(&req.state.id, Some(lifetime));
+    }
+
+    // Announcing a held allocation again would reset its statistics and count it twice.
+    if !held {
+        req.state
+            .handler
+            .on_allocated(&req.state.id, username, port);
+    }
 
     {
         let mut message =
@@ -451,6 +482,12 @@ where
         message.append::<Software>(&req.state.software);
         message.flush(Some(&password)).ok()?;
     }
+
+    req.state.manager.remember_allocate_reply(
+        &req.state.id,
+        req.payload.transaction_id(),
+        req.response_buffer,
+    );
 
     Some(RouteResult {
         method: Some(ALLOCATE_RESPONSE),
@@ -813,6 +850,11 @@ fn forward(relay: Relay, data: &[u8], buffer: &mut BytesMut) -> Option<RouteResu
         message.append::<XorPeerAddress>(relay.source);
         message.append::<Data>(data);
         message.flush(None).ok()?;
+    }
+
+    // The 16-bit length would wrap and put the receiver's TCP stream out of step.
+    if buffer.len() - 20 > u16::MAX as usize {
+        return None;
     }
 
     Some(RouteResult {

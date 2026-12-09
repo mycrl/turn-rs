@@ -291,7 +291,6 @@ mod tests {
                 },
             },
             server::provider::{tcp::TcpServer, udp::UdpServer},
-            service::InterfaceAddr,
         };
 
         const REALM: &str = "test";
@@ -498,13 +497,7 @@ mod tests {
             let service = TurnService::new(ServiceOptions {
                 realm: REALM.to_string(),
                 port_range: config.server.port_range,
-                // A TURNS-only server is not supported yet: an Allocate over TCP needs a UDP
-                // interface to take the relayed address from.
-                interfaces: vec![InterfaceAddr {
-                    addr,
-                    external: addr,
-                    transport: Transport::Udp,
-                }],
+                interfaces: Vec::new(),
                 handler: Handler::new(config, statistics.clone()).await.unwrap(),
             });
 

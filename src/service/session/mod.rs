@@ -137,6 +137,23 @@ pub enum BindError {
     Conflict,
 }
 
+/// What an Allocate request gets on a 5-tuple that may already hold an allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllocateReplay {
+    /// The 5-tuple holds no allocation: handle the request.
+    Fresh,
+    /// A retransmission of the request that made the allocation: answer with this response again.
+    Retransmission(Vec<u8>),
+    /// Any other Allocate on a held allocation (437).
+    Mismatch,
+}
+
+#[derive(Debug)]
+struct AllocateReply {
+    transaction_id: Vec<u8>,
+    response: Vec<u8>,
+}
+
 /// Why an allocation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocateError {
@@ -175,9 +192,24 @@ pub const MAX_SESSION_LIFETIME: u64 = 3600;
 /// assert_eq!(clamp_lifetime(Some(u32::MAX)), 3600);
 /// ```
 pub fn clamp_lifetime(requested: Option<u32>) -> u32 {
+    clamp_lifetime_within(requested, MAX_SESSION_LIFETIME as u32)
+}
+
+/// `clamp_lifetime` with the server's own maximum; a maximum below the default still grants
+/// the default (RFC 8656 §7.2).
+///
+/// ```
+/// use turn_server::service::session::clamp_lifetime_within;
+///
+/// assert_eq!(clamp_lifetime_within(Some(3600), 1200), 1200);
+/// assert_eq!(clamp_lifetime_within(Some(900), 1200), 900);
+/// assert_eq!(clamp_lifetime_within(Some(3600), 60), 600);
+/// ```
+pub fn clamp_lifetime_within(requested: Option<u32>, max: u32) -> u32 {
     requested
         .unwrap_or(DEFAULT_SESSION_LIFETIME as u32)
-        .clamp(DEFAULT_SESSION_LIFETIME as u32, MAX_SESSION_LIFETIME as u32)
+        .min(max)
+        .max(DEFAULT_SESSION_LIFETIME as u32)
 }
 
 /// turn session information.
@@ -205,6 +237,8 @@ pub enum Session {
         ///
         /// SessionManager are all bound to only one port and one channel.
         allocated_port: Option<u16>,
+        /// The IP address of the relayed transport address given to the client, once allocated.
+        relayed_ip: Option<IpAddr>,
         /// Peer ports named in permissions and the sessions that owned them then. Only the
         /// management API reads this; relaying uses `permissions`.
         port_relay_table: HashMap</* port */ u16, Identifier>,
@@ -249,6 +283,8 @@ pub struct SessionManager<T> {
     // Records the sessions corresponding to each assigned port, which will be needed when looking
     // up sessions assigned to this port based on the port number.
     port_mapping_table: RwLock<Table</* port */ u16, Identifier>>,
+    // The success response of each live allocation's Allocate, to answer its retransmissions.
+    allocate_replies: Mutex<HashMap<Identifier, AllocateReply>>,
     timer: Timer,
     handler: T,
 }
@@ -261,6 +297,7 @@ where
         let this = Arc::new(Self {
             port_allocator: Mutex::new(PortAllocator::new(options.port_range)),
             port_mapping_table: RwLock::new(Table::default()),
+            allocate_replies: Mutex::new(HashMap::new()),
             sessions: RwLock::new(Table::default()),
             timer: Timer::default(),
             handler: options.handler,
@@ -309,8 +346,11 @@ where
         let mut sessions = self.sessions.write();
         let mut port_allocator = self.port_allocator.lock();
         let mut port_mapping_table = self.port_mapping_table.write();
+        let mut allocate_replies = self.allocate_replies.lock();
 
         identifiers.iter().for_each(|k| {
+            allocate_replies.remove(k);
+
             if let Some(Session::Authenticated {
                 allocated_port,
                 username,
@@ -586,6 +626,7 @@ where
                 expires: now + DEFAULT_SESSION_LIFETIME,
                 username: username.to_string(),
                 allocated_port: None,
+                relayed_ip: None,
                 password,
                 nonce,
                 nonce_expires,
@@ -718,6 +759,63 @@ where
         self.try_allocate(identifier, lifetime).ok()
     }
 
+    /// How to answer an Allocate request with this transaction ID (RFC 8656 §7.2): a
+    /// retransmission of the request that made the allocation gets its response again.
+    pub fn allocation_replay(
+        &self,
+        identifier: &Identifier,
+        transaction_id: &[u8],
+    ) -> AllocateReplay {
+        if !self.has_allocation(identifier) {
+            return AllocateReplay::Fresh;
+        }
+
+        match self.allocate_replies.lock().get(identifier) {
+            Some(reply) if reply.transaction_id == transaction_id => {
+                AllocateReplay::Retransmission(reply.response.clone())
+            }
+            _ => AllocateReplay::Mismatch,
+        }
+    }
+
+    /// The relayed IP address of the allocation: `ip` the first time, the stored one after.
+    ///
+    /// Peers see relayed data coming from this address, so it must not change.
+    pub fn relayed_ip(&self, identifier: &Identifier, ip: IpAddr) -> IpAddr {
+        match self.sessions.write().get_mut(identifier) {
+            Some(Session::Authenticated { relayed_ip, .. }) => *relayed_ip.get_or_insert(ip),
+            _ => ip,
+        }
+    }
+
+    /// Keep the success `response` of the Allocate request with this transaction ID for as long
+    /// as the allocation lives.
+    pub fn remember_allocate_reply(
+        &self,
+        identifier: &Identifier,
+        transaction_id: &[u8],
+        response: &[u8],
+    ) {
+        // The read lock keeps the allocation from being removed, and its reply cleared, meanwhile.
+        let sessions = self.sessions.read();
+
+        if matches!(
+            sessions.get(identifier),
+            Some(Session::Authenticated {
+                allocated_port: Some(_),
+                ..
+            })
+        ) {
+            self.allocate_replies.lock().insert(
+                *identifier,
+                AllocateReply {
+                    transaction_id: transaction_id.to_vec(),
+                    response: response.to_vec(),
+                },
+            );
+        }
+    }
+
     /// Like `allocate`, but says why an allocation was refused.
     pub fn try_allocate(
         &self,
@@ -777,7 +875,8 @@ where
             .allocate(None)
             .ok_or(AllocateError::NoPorts)?;
         *allocated_port = Some(port);
-        *expires = self.timer.get() + clamp_lifetime(lifetime) as u64;
+        *expires =
+            self.timer.get() + clamp_lifetime_within(lifetime, self.handler.max_lifetime()) as u64;
 
         // Write the allocation port binding table.
         self.port_mapping_table.write().insert(port, *identifier);
@@ -937,7 +1036,17 @@ where
             return None;
         };
 
-        let source = SocketAddr::new(identifier.external.ip(), local_port);
+        // Data comes from the relayed address the sender was given, which may differ from the
+        // address its connection reached the server on.
+        let source_ip = match sessions.get(identifier) {
+            Some(Session::Authenticated {
+                relayed_ip: Some(ip),
+                ..
+            }) => *ip,
+            _ => identifier.external.ip(),
+        };
+
+        let source = SocketAddr::new(source_ip, local_port);
         if !permissions
             .get(&source.ip())
             .is_some_and(|expires| *expires > now)
@@ -1073,7 +1182,7 @@ where
             };
 
             if requested != Some(0) {
-                let lifetime = clamp_lifetime(requested);
+                let lifetime = clamp_lifetime_within(requested, self.handler.max_lifetime());
                 *expires = self.timer.get() + lifetime as u64;
 
                 return Some(lifetime);

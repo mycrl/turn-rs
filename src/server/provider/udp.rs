@@ -15,6 +15,9 @@ use crate::server::{
     provider::{ProviderServer, ProviderStream, ServerOptions},
 };
 
+// The most a UDP datagram carries: 65535 less the IP and UDP headers.
+const MAX_DATAGRAM_SIZE: usize = 65507;
+
 // A closing session's address and the packets it queued but never read.
 type CloseSignal = (SocketAddr, Vec<Buffer>);
 
@@ -34,6 +37,12 @@ impl ProviderStream for UdpSession {
     }
 
     async fn write(&mut self, buffer: &[u8]) -> Result<()> {
+        // A bigger datagram, relayed from a TCP client, cannot be sent. Dropping it costs only
+        // that packet, whereas the error would end the session.
+        if buffer.len() > MAX_DATAGRAM_SIZE {
+            return Ok(());
+        }
+
         if let Err(e) = self.socket.send_to(buffer, self.addr).await {
             // Note: An error will also be reported when the remote host is
             // shut down, which is not processed yet, but a

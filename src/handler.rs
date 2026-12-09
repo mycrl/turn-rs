@@ -73,6 +73,14 @@ impl ServiceHandler for Handler {
         self.config.server.max_allocations_per_ip
     }
 
+    fn max_lifetime(&self) -> u32 {
+        self.config.server.max_lifetime
+    }
+
+    fn strict_allocate_mismatch(&self) -> bool {
+        self.config.server.strict_allocate_mismatch
+    }
+
     fn credentials_expired(&self, username: &str) -> bool {
         let auth = &self.config.auth;
         if !auth.static_auth_secret_expiry
