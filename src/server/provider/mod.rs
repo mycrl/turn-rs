@@ -3,7 +3,7 @@ pub mod udp;
 
 use std::{net::SocketAddr, task::Poll, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use tokio::time::interval;
 
 use crate::{
@@ -170,7 +170,87 @@ pub trait ProviderServer: Sized + Send {
 
             log::error!("server shutdown: interface={local_addr:?}, transport={transport:?}");
 
-            Ok(())
+            // An error, so the process exits non-zero and a supervisor restarts it.
+            Err(anyhow!(
+                "server shutdown: interface={local_addr:?}, transport={transport:?}"
+            ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::{
+        config::Config,
+        handler::Handler,
+        service::{Service as TurnService, ServiceOptions},
+    };
+
+    // A listener whose accept loop ends at once.
+    struct ClosedServer;
+
+    struct NoStream;
+
+    impl ProviderStream for NoStream {
+        async fn read(&mut self) -> Result<Buffer> {
+            unreachable!()
+        }
+
+        async fn write(&mut self, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    impl ProviderServer for ClosedServer {
+        type Stream = NoStream;
+
+        async fn bind(_: &ServerOptions) -> Result<Self> {
+            Ok(Self)
+        }
+
+        async fn accept(&mut self) -> Result<Poll<(NoStream, SocketAddr)>> {
+            Err(anyhow!("closed"))
+        }
+
+        fn local_addr(&self) -> Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse()?)
+        }
+    }
+
+    // A stopped listener must surface as an error so the process exits non-zero.
+    #[tokio::test]
+    async fn stopped_listener_returns_error() -> Result<()> {
+        let config = Config::default();
+        let statistics = Statistics::default();
+        let service = TurnService::new(ServiceOptions {
+            realm: "test".to_string(),
+            port_range: config.server.port_range,
+            interfaces: Vec::new(),
+            handler: Handler::new(config, statistics.clone()).await?,
+        });
+
+        let addr = "127.0.0.1:0".parse()?;
+        let ret = ClosedServer::start(
+            ServerOptions {
+                transport: Transport::Udp,
+                idle_timeout: 20,
+                listen: addr,
+                external: addr,
+                ssl: None,
+                mtu: 1500,
+            },
+            service,
+            statistics,
+            Switch::default(),
+        )
+        .await;
+
+        assert!(ret.is_err());
+
+        Ok(())
     }
 }

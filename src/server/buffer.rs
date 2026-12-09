@@ -103,17 +103,26 @@ impl MemoryPool {
             .unwrap_or(Self::MAX_MESSAGE_SIZE)
             .min(Self::MAX_MESSAGE_SIZE);
 
-        Buffer(Some(
-            self.0
-                .pop()
-                .unwrap_or_else(|| BytesMut::with_capacity(capacity)),
-        ))
+        let mut bytes = self
+            .0
+            .pop()
+            .unwrap_or_else(|| BytesMut::with_capacity(capacity));
+
+        // A pooled buffer may have been sized for a smaller message.
+        bytes.reserve(capacity);
+
+        Buffer(Some(bytes))
     }
 
     // Return a buffer to the pool.
     fn return_buffer(&self, buffer: &mut Buffer) {
         if let Some(mut bytes) = buffer.0.take() {
             ACQUIRE_BUFFER_NUM.fetch_sub(1, Ordering::Relaxed);
+
+            // A buffer grown past the maximum would let a UDP receive accept larger datagrams.
+            if bytes.capacity() > Self::MAX_MESSAGE_SIZE {
+                return;
+            }
 
             // Clear the buffer to reuse it.
             bytes.clear();
@@ -165,5 +174,32 @@ impl DerefMut for Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         MEMORY_POOL.return_buffer(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A UDP receive reads into the buffer's spare capacity, so a small pooled buffer
+    // would truncate the datagram.
+    #[tokio::test]
+    async fn pooled_buffer_has_requested_capacity() {
+        while MEMORY_POOL.0.pop().is_some() {}
+
+        drop(Buffer::with_capacity(28));
+
+        assert!(Buffer::new().capacity() >= Buffer::MAX_MESSAGE_SIZE);
+    }
+
+    #[tokio::test]
+    async fn oversized_buffer_is_not_pooled() {
+        let mut buffer = Buffer::new();
+        buffer.extend_from_slice(&[0u8; Buffer::MAX_MESSAGE_SIZE * 2]);
+        drop(buffer);
+
+        while let Some(bytes) = MEMORY_POOL.0.pop() {
+            assert!(bytes.capacity() <= Buffer::MAX_MESSAGE_SIZE);
+        }
     }
 }

@@ -508,12 +508,13 @@ impl<'a> Message<'a> {
         // First check whether the message length is valid. Here, the length needs
         // to add the 20 bytes of the header, because the length field here does
         // not include the header length.
-        {
-            let size = u16::from_be_bytes(bytes[2..4].try_into()?) as usize + 20;
-            if len < size {
-                return Err(Error::InvalidInput);
-            }
+        let body = u16::from_be_bytes(bytes[2..4].try_into()?) as usize;
+        if len < body + 20 || !body.is_multiple_of(4) {
+            return Err(Error::InvalidInput);
         }
+
+        // Attributes end at the declared length; bytes after it are not part of the message.
+        let len = body + 20;
 
         // Check whether the magic number is the same.
         let transaction_id = if bytes[4..8] != MAGIC_COOKIE.to_be_bytes() {
@@ -530,7 +531,7 @@ impl<'a> Message<'a> {
         loop {
             // if the buf length is not long enough to continue,
             // jump out of the loop.
-            if len - offset < 4 {
+            if len.saturating_sub(offset) < 4 {
                 break;
             }
 
@@ -548,7 +549,7 @@ impl<'a> Message<'a> {
 
             // check if the attribute length has overflowed.
             offset += 4;
-            if len - offset < size {
+            if len.saturating_sub(offset) < size {
                 break;
             }
 
@@ -603,7 +604,7 @@ impl<'a> Message<'a> {
     /// assert_eq!(size, 20);
     /// ```
     pub fn message_size(buffer: &[u8]) -> Result<usize, Error> {
-        if buffer[0] >> 6 != 0 || buffer.len() < 4 {
+        if buffer.len() < 4 || buffer[0] >> 6 != 0 {
             return Err(Error::InvalidInput);
         }
 

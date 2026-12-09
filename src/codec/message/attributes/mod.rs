@@ -481,9 +481,11 @@ impl<'a> Attribute<'a> for PasswordAlgorithm {
             _ => return Err(Error::InvalidInput),
         };
 
-        // Ignore attribute value, as it does not exist currently
-        let size = bytes.get_u16();
-        bytes.advance(super::alignment_32(size as usize));
+        // Ignore the parameters, as no algorithm defines any yet.
+        let size = bytes.get_u16() as usize;
+        if bytes.len() < size + super::alignment_32(size) {
+            return Err(Error::InvalidInput);
+        }
 
         Ok(ty)
     }
@@ -530,9 +532,14 @@ impl<'a> Attribute<'a> for PasswordAlgorithms {
                 _ => break,
             };
 
-            // Ignore attribute value, as it does not exist currently
-            let size = bytes.get_u16();
-            bytes.advance(super::alignment_32(size as usize));
+            // Ignore the parameters, as no algorithm defines any yet.
+            let size = bytes.get_u16() as usize;
+            let skip = size + super::alignment_32(size);
+            if bytes.len() < skip {
+                break;
+            }
+
+            bytes.advance(skip);
 
             algorithms.push(ty);
         }
@@ -974,7 +981,9 @@ impl<'a> Attribute<'a> for ChannelNumber {
     }
 
     fn deserialize(bytes: &'a [u8], _: &'a [u8]) -> Result<Self::Item, Self::Error> {
-        Ok(u16::from_be_bytes(bytes[..2].try_into()?))
+        let number = bytes.get(..2).ok_or(Error::InvalidInput)?;
+
+        Ok(u16::from_be_bytes(number.try_into()?))
     }
 }
 

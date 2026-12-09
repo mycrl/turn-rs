@@ -914,6 +914,37 @@ where
         }
     }
 
+    /// For a channel whose peer has no channel back, get the sender's relay port and the peer,
+    /// but only if the peer has a permission for that relay port.
+    pub fn get_channel_indication_address(
+        &self,
+        identifier: &Identifier,
+        channel: u16,
+    ) -> Option<(/* local port */ u16, Identifier)> {
+        let session = self.sessions.read();
+
+        let Session::Authenticated {
+            channel_relay_table,
+            allocated_port,
+            ..
+        } = session.get(identifier)?
+        else {
+            return None;
+        };
+
+        let local_port = (*allocated_port)?;
+        let peer = channel_relay_table.get(&channel)?;
+
+        let Session::Authenticated {
+            port_relay_table, ..
+        } = session.get(peer)?
+        else {
+            return None;
+        };
+
+        (port_relay_table.get(&local_port)? == identifier).then_some((local_port, *peer))
+    }
+
     /// Get the address of the port binding.
     ///
     /// # Test

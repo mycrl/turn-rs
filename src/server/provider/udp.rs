@@ -15,8 +15,11 @@ use crate::server::{
     provider::{ProviderServer, ProviderStream, ServerOptions},
 };
 
+// A closing session's address and the packets it queued but never read.
+type CloseSignal = (SocketAddr, Vec<Buffer>);
+
 pub struct UdpSession {
-    close_signal_sender: UnboundedSender<SocketAddr>,
+    close_signal_sender: UnboundedSender<CloseSignal>,
     bytes_receiver: Receiver<Buffer>,
     socket: Arc<UdpSocket>,
     addr: SocketAddr,
@@ -46,7 +49,13 @@ impl ProviderStream for UdpSession {
     async fn close(&mut self) {
         self.bytes_receiver.close();
 
-        let _ = self.close_signal_sender.send(self.addr);
+        // Packets queued after the session stopped reading belong to the peer's next session.
+        let mut pending = Vec::new();
+        while let Ok(buffer) = self.bytes_receiver.try_recv() {
+            pending.push(buffer);
+        }
+
+        let _ = self.close_signal_sender.send((self.addr, pending));
     }
 }
 
@@ -61,13 +70,51 @@ impl ProviderServer for UdpServer {
     async fn bind(options: &ServerOptions) -> Result<Self> {
         let socket = Arc::new(UdpSocket::bind(options.listen).await?);
         let (socket_sender, socket_receiver) = unbounded_channel::<UdpSession>();
-        let (close_signal_sender, mut close_signal_receiver) = unbounded_channel::<SocketAddr>();
+        let (close_signal_sender, mut close_signal_receiver) = unbounded_channel::<CloseSignal>();
 
         {
             let socket = socket.clone();
 
             tokio::spawn(async move {
                 let mut sockets = HashMap::<SocketAddr, Sender<Buffer>>::with_capacity(1024);
+
+                // Queues a packet for the peer's session, starting one if it has none.
+                // Returns false once the accept side is gone.
+                let dispatch = |sockets: &mut HashMap<SocketAddr, Sender<Buffer>>,
+                                addr: SocketAddr,
+                                buffer: Buffer| {
+                    let buffer = match sockets.get(&addr) {
+                        Some(stream) => match stream.try_send(buffer) {
+                            // The session stopped reading, so this packet starts the next one.
+                            Err(TrySendError::Closed(buffer)) => {
+                                sockets.remove(&addr);
+                                buffer
+                            }
+                            // A full queue only drops this packet; removing the entry would
+                            // spawn a second session for the same peer.
+                            _ => return true,
+                        },
+                        None => buffer,
+                    };
+
+                    let (tx, bytes_receiver) = channel::<Buffer>(100);
+
+                    // Send the first packet to the new socket
+                    if tx.try_send(buffer).is_err() {
+                        return true;
+                    }
+
+                    sockets.insert(addr, tx);
+
+                    socket_sender
+                        .send(UdpSession {
+                            close_signal_sender: close_signal_sender.clone(),
+                            socket: socket.clone(),
+                            bytes_receiver,
+                            addr,
+                        })
+                        .is_ok()
+                };
 
                 loop {
                     let mut buffer = Buffer::new();
@@ -80,7 +127,7 @@ impl ProviderServer for UdpServer {
                                 // shut down, which is not processed yet, but a
                                 // warning will be issued.
                                 Err(e) => {
-                                    if e.kind() != ErrorKind::ConnectionReset {
+                                    if e.kind() != ErrorKind::ConnectionReset && !is_message_too_long(&e) {
                                         log::error!("udp server recv_from error={e}");
 
                                         break;
@@ -94,39 +141,19 @@ impl ProviderServer for UdpServer {
                                 continue;
                             }
 
-                            if let Some(stream) = sockets.get(&addr) {
-                                // A full queue only drops this packet; removing the entry would
-                                // spawn a second session for the same peer.
-                                if let Err(TrySendError::Closed(_)) = stream.try_send(buffer) {
-                                    sockets.remove(&addr);
-                                }
-                            } else {
-                                let (tx, bytes_receiver) = channel::<Buffer>(100);
-
-                                // Send the first packet to the new socket
-                                if tx.try_send(buffer).is_err() {
-                                    continue;
-                                }
-
-                                sockets.insert(addr, tx);
-
-                                if socket_sender
-                                    .send(UdpSession {
-                                        close_signal_sender: close_signal_sender.clone(),
-                                        socket: socket.clone(),
-                                        bytes_receiver,
-                                        addr,
-                                    })
-                                    .is_err()
-                                {
-                                    break;
-                                }
+                            if !dispatch(&mut sockets, addr, buffer) {
+                                break;
                             }
                         }
-                        Some(addr) = close_signal_receiver.recv() => {
-                            // The entry may already belong to a newer session for this peer.
+                        Some((addr, pending)) = close_signal_receiver.recv() => {
+                            // The entry may already belong to a newer session for this peer; the
+                            // pending packets then follow that session's first packet.
                             if sockets.get(&addr).is_some_and(|tx| tx.is_closed()) {
                                 sockets.remove(&addr);
+                            }
+
+                            if !pending.into_iter().all(|buffer| dispatch(&mut sockets, addr, buffer)) {
+                                break;
                             }
                         }
                         else => {
@@ -158,4 +185,10 @@ impl ProviderServer for UdpServer {
     fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.socket.local_addr()?)
     }
+}
+
+// Windows reports a datagram larger than the receive buffer as WSAEMSGSIZE instead of
+// truncating it; only that datagram is lost.
+fn is_message_too_long(e: &std::io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(10040)
 }

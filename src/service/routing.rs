@@ -216,11 +216,6 @@ where
                     .get_ref()?
                     .nonce(),
             );
-
-            message.append::<PasswordAlgorithms>(vec![
-                PasswordAlgorithm::Md5,
-                PasswordAlgorithm::Sha256,
-            ]);
         }
 
         message.flush(None).ok()?;
@@ -417,8 +412,9 @@ where
 
     let mut ports = Vec::with_capacity(15);
     for it in req.payload.get_all::<XorPeerAddress>() {
+        // 403, not 443: Firefox drops the whole TURN server on any other error.
         if !req.verify_ip(&it) {
-            return reject(req, ErrorType::PeerAddressFamilyMismatch);
+            return reject(req, ErrorType::Forbidden);
         }
 
         ports.push(it.port());
@@ -481,7 +477,7 @@ where
     };
 
     if !req.verify_ip(&peer) {
-        return reject(req, ErrorType::PeerAddressFamilyMismatch);
+        return reject(req, ErrorType::Forbidden);
     }
 
     let Some(number) = req.payload.get::<ChannelNumber>() else {
@@ -686,17 +682,33 @@ fn channel_data<T>(req: Request<'_, '_, T, ChannelData<'_>>) -> Option<RouteResu
 where
     T: ServiceHandler,
 {
-    let (relay_channel, relay) = req
-        .state
-        .manager
-        .get_channel_relay_address(&req.state.id, req.payload.number())?;
+    let manager = &req.state.manager;
+    let number = req.payload.number();
+
+    if let Some((relay_channel, relay)) = manager.get_channel_relay_address(&req.state.id, number) {
+        ChannelData::new(relay_channel, req.payload.bytes()).encode(req.response_buffer);
+
+        return Some(RouteResult {
+            relay: Some(relay),
+            method: None,
+        });
+    }
+
+    // Without a channel back to the sender, the peer gets the data as a Data indication.
+    let (local_port, relay) = manager.get_channel_indication_address(&req.state.id, number)?;
+    let transaction_id: [u8; 12] = rand::random();
 
     {
-        ChannelData::new(relay_channel, req.payload.bytes()).encode(req.response_buffer);
+        let mut message =
+            MessageEncoder::new(DATA_INDICATION, &transaction_id, req.response_buffer);
+
+        message.append::<XorPeerAddress>(SocketAddr::new(req.state.id.external.ip(), local_port));
+        message.append::<Data>(req.payload.bytes());
+        message.flush(None).ok()?;
     }
 
     Some(RouteResult {
+        method: Some(DATA_INDICATION),
         relay: Some(relay),
-        method: None,
     })
 }

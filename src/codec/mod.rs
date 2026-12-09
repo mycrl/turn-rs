@@ -159,7 +159,9 @@ impl Decoder {
     /// }
     /// ```
     pub fn decode<'a>(&'a mut self, bytes: &'a [u8]) -> Result<DecodeResult<'a>, Error> {
-        assert!(bytes.len() >= 4);
+        if bytes.len() < 4 {
+            return Err(Error::InvalidInput);
+        }
 
         let flag = bytes[0] >> 6;
         if flag > 3 {
@@ -196,7 +198,11 @@ impl Decoder {
     /// assert_eq!(size, 96);
     /// ```
     pub fn message_size(bytes: &[u8], is_tcp: bool) -> Result<usize, Error> {
-        let flag = bytes[0] >> 6;
+        let Some(first) = bytes.first() else {
+            return Err(Error::InvalidInput);
+        };
+
+        let flag = first >> 6;
         if flag > 3 {
             return Err(Error::InvalidInput);
         }

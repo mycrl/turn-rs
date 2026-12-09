@@ -12,8 +12,6 @@ use prometheus::{
     Encoder, IntCounter, IntGauge, TextEncoder, register_int_counter, register_int_gauge,
 };
 
-use tokio::net::TcpListener;
-
 use crate::{
     config::Config,
     service::Transport,
@@ -137,11 +135,11 @@ pub async fn start_server(config: Config) -> Result<()> {
         }
 
         {
-            let listener = TcpListener::bind(config.listen).await?;
-
             log::info!("prometheus server listening={:?}", config.listen);
 
-            axum::serve(listener, app).await?;
+            axum_server::bind(config.listen)
+                .serve(app.into_make_service())
+                .await?;
         }
     } else {
         std::future::pending().await

@@ -123,11 +123,7 @@ impl RpcHooksService {
                     builder = builder.tls_config(
                         ClientTlsConfig::new()
                             .ca_certificate(Certificate::from_pem(ssl.certificate_chain.clone()))
-                            .domain_name(
-                                url::Url::parse(&hooks.endpoint)?.domain().ok_or_else(|| {
-                                    anyhow::anyhow!("Invalid hooks server domain")
-                                })?,
-                            ),
+                            .domain_name(hooks_domain(&hooks.endpoint)?),
                     )?;
                 }
 
@@ -225,4 +221,15 @@ impl RpcHooksService {
 
         None
     }
+}
+
+// The TLS server name of the hooks endpoint: its host, which must be a domain.
+#[cfg(feature = "ssl")]
+fn hooks_domain(endpoint: &str) -> Result<String> {
+    endpoint
+        .parse::<tonic::transport::Uri>()?
+        .host()
+        .filter(|host| host.parse::<std::net::IpAddr>().is_err() && !host.starts_with('['))
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("Invalid hooks server domain"))
 }

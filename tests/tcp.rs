@@ -1,3 +1,4 @@
+mod common;
 mod samples;
 
 use std::time::Duration;
@@ -92,4 +93,55 @@ async fn read_error_closes_connection() -> Result<()> {
     assert_eq!(read, 0, "expected the server to close the connection");
 
     Ok(())
+}
+
+// Running out of file descriptors must not stop the listener: once connections
+// are released, the server has to accept again instead of having exited.
+#[cfg(unix)]
+#[tokio::test]
+async fn fd_exhaustion_does_not_stop_server() -> Result<()> {
+    let addr = "127.0.0.1:34783";
+
+    let dir = common::TempDir::new("fd-test")?;
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\nrealm = \"test\"\n\n[[server.interfaces]]\ntransport = \"tcp\"\nlisten = \"{addr}\"\nexternal = \"{addr}\"\nidle-timeout = 30\n\n[log]\nlevel = \"error\"\n"
+        ),
+    )?;
+
+    // A low fd limit for the server process only.
+    let mut server = common::spawn_with_fd_limit(64, &config)?;
+
+    timeout(Duration::from_secs(10), async {
+        while TcpStream::connect(addr).await.is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+
+    let mut mute = Vec::new();
+    for _ in 0..100 {
+        if let Ok(stream) = TcpStream::connect(addr).await {
+            mute.push(stream);
+        }
+    }
+
+    sleep(Duration::from_secs(1)).await;
+    let exited = server.try_wait()?;
+    drop(mute);
+
+    let res = async {
+        assert!(exited.is_none(), "server exited: {exited:?}");
+
+        // Released descriptors let the listener accept again.
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.write_all(samples::BINDING_REQUEST).await?;
+        read_binding_response(&mut stream).await
+    }
+    .await;
+
+    let _ = server.kill().await;
+    res
 }

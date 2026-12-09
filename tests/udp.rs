@@ -107,10 +107,94 @@ async fn close_does_not_drop_newer_session() -> Result<()> {
 
         assert_eq!(sessions.len(), 1, "round {round}: sessions after close");
 
+        // Drain first: packets left unread on close are handed to a new session.
         for mut session in sessions {
+            while let Ok(Ok(_)) = timeout(Duration::from_millis(20), session.read()).await {}
             session.close().await;
         }
     }
+
+    Ok(())
+}
+
+async fn accept(server: &mut UdpServer) -> Result<impl ProviderStream> {
+    let Poll::Ready((session, _)) = timeout(Duration::from_secs(2), server.accept()).await?? else {
+        unreachable!()
+    };
+
+    Ok(session)
+}
+
+// A packet queued for a session that closes before reading it belongs to the peer's
+// next session (e.g. a new client that got the same port), not to the closed one.
+#[tokio::test]
+async fn queued_packet_survives_session_close() -> Result<()> {
+    let addr = "127.0.0.1:34797";
+    let mut server = bind(addr).await?;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+    client.send_to(&[1u8; 20], addr).await?;
+
+    let mut old = accept(&mut server).await?;
+    old.read().await?;
+
+    client.send_to(&[2u8; 20], addr).await?;
+    sleep(Duration::from_millis(50)).await;
+    old.close().await;
+
+    let mut new = accept(&mut server).await?;
+    assert_eq!(
+        &timeout(Duration::from_secs(2), new.read()).await??[..],
+        &[2u8; 20]
+    );
+
+    Ok(())
+}
+
+// A packet that arrives after a session stopped reading, but before its close signal
+// is handled, must start a new session instead of being dropped.
+#[tokio::test]
+async fn packet_for_closed_queue_starts_new_session() -> Result<()> {
+    let addr = "127.0.0.1:34798";
+    let mut server = bind(addr).await?;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+    client.send_to(&[1u8; 20], addr).await?;
+
+    // Dropping the session closes its queue without sending a close signal.
+    drop(accept(&mut server).await?);
+
+    client.send_to(&[2u8; 20], addr).await?;
+
+    let mut new = accept(&mut server).await?;
+    assert_eq!(
+        &timeout(Duration::from_secs(2), new.read()).await??[..],
+        &[2u8; 20]
+    );
+
+    Ok(())
+}
+
+// A datagram larger than the receive buffer must cost only itself: Windows reports it
+// as an error instead of truncating it, and that error must not stop the server.
+#[tokio::test]
+async fn oversized_datagram_does_not_stop_server() -> Result<()> {
+    let addr = "127.0.0.1:34799";
+    let mut server = bind(addr).await?;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+    client.send_to(&[1u8; 8000], addr).await?;
+    client.send_to(&[2u8; 20], addr).await?;
+
+    let mut session = accept(&mut server).await?;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if &session.read().await?[..] == &[2u8; 20] {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
 
     Ok(())
 }
