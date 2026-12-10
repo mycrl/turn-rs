@@ -158,7 +158,7 @@ mtu = 1500
 # This option specifies the prometheus server binding address used to expose
 # the metrics.
 #
-# listen = "127.0.0.1:9090"
+# listen = "127.0.0.1:9184"
 #
 #
 # ssl configuration
@@ -225,6 +225,14 @@ stdout = true
 # This option can be used to log to a file directory.
 #
 # file-directory = "/var/log/turn-server"
+#
+#
+# Seconds between the `stats` lines in the log: gauges as they are, counters
+# as their change since the previous line, under the names the prometheus
+# exporter uses. Needs no [prometheus] section. Logged at `info`, so `level`
+# above must be "info" or lower. 0 means no lines.
+#
+# stats-interval = 60
 #
 #
 [auth]

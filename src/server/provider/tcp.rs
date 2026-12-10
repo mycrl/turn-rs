@@ -30,6 +30,9 @@ use tokio_rustls::{
 #[cfg(feature = "ssl")]
 use crate::config::Ssl;
 
+#[cfg(feature = "ssl")]
+use super::certificate;
+
 use crate::{
     codec::Decoder,
     server::{
@@ -113,17 +116,24 @@ impl ProviderStream for TcpSession {
     }
 }
 
+/// Builds the acceptor and reports the expiry of the leaf certificate.
 #[cfg(feature = "ssl")]
-fn load_acceptor(ssl: &Ssl) -> Result<TlsAcceptor> {
-    Ok(TlsAcceptor::from(Arc::new(
+fn load_acceptor(ssl: &Ssl, interface: SocketAddr) -> Result<TlsAcceptor> {
+    let chain = CertificateDer::pem_file_iter(ssl.certificate_chain.clone())?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let acceptor = TlsAcceptor::from(Arc::new(
         ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
-                CertificateDer::pem_file_iter(ssl.certificate_chain.clone())?
-                    .collect::<Result<Vec<_>, _>>()?,
+                chain.clone(),
                 PrivateKeyDer::from_pem_file(ssl.private_key.clone())?,
             )?,
-    )))
+    ));
+
+    certificate::report(interface, chain.first().map(|it| it.as_ref()));
+
+    Ok(acceptor)
 }
 
 // Bounds how long a client may hold a connection before finishing the handshake.
@@ -147,25 +157,39 @@ impl ProviderServer for TcpServer {
     async fn bind(options: &ServerOptions) -> Result<Self> {
         #[cfg(feature = "ssl")]
         let acceptor = if let Some(ssl) = &options.ssl {
-            let acceptor = Arc::new(RwLock::new(load_acceptor(ssl)?));
+            let acceptor = Arc::new(RwLock::new(load_acceptor(ssl, options.listen)?));
 
             if let Some(mut reload) = options.reload.clone() {
-                let (acceptor, ssl) = (acceptor.clone(), ssl.clone());
+                let (acceptor, ssl, listen) = (acceptor.clone(), ssl.clone(), options.listen);
 
                 tokio::spawn(async move {
                     while reload.changed().await.is_ok() {
-                        match load_acceptor(&ssl) {
+                        match load_acceptor(&ssl, listen) {
                             Ok(it) => {
                                 *acceptor.write() = it;
+
+                                #[cfg(feature = "prometheus")]
+                                crate::prometheus::METRICS
+                                    .tls_certificate_reloads
+                                    .with_label_values(&["ok"])
+                                    .inc();
 
                                 log::info!(
                                     "tls certificate reloaded: certificate-chain={}",
                                     ssl.certificate_chain
                                 );
                             }
-                            Err(e) => log::error!(
-                                "tls certificate reload failed, keeping the current one: err={e}"
-                            ),
+                            Err(e) => {
+                                #[cfg(feature = "prometheus")]
+                                crate::prometheus::METRICS
+                                    .tls_certificate_reloads
+                                    .with_label_values(&["error"])
+                                    .inc();
+
+                                log::error!(
+                                    "tls certificate reload failed, keeping the current one: err={e}"
+                                );
+                            }
                         }
                     }
                 });
@@ -213,17 +237,29 @@ impl ProviderServer for TcpServer {
                             set_nodelay(&socket, addr);
 
                             self.handshakes.spawn(async move {
-                                match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await {
-                                    Ok(Ok(stream)) => Some((stream, addr)),
-                                    Ok(Err(e)) => {
-                                        log::warn!("tls handshake failed: addr={addr}, err={e}");
-                                        None
-                                    }
-                                    Err(_) => {
-                                        log::warn!("tls handshake timed out: addr={addr}");
-                                        None
-                                    }
-                                }
+                                let (result, session) =
+                                    match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await {
+                                        Ok(Ok(stream)) => ("ok", Some((stream, addr))),
+                                        Ok(Err(e)) => {
+                                            log::warn!("tls handshake failed: addr={addr}, err={e}");
+                                            ("failed", None)
+                                        }
+                                        Err(_) => {
+                                            log::warn!("tls handshake timed out: addr={addr}");
+                                            ("timeout", None)
+                                        }
+                                    };
+
+                                #[cfg(feature = "prometheus")]
+                                crate::prometheus::METRICS
+                                    .tls_handshakes
+                                    .with_label_values(&[result])
+                                    .inc();
+
+                                #[cfg(not(feature = "prometheus"))]
+                                let _ = result;
+
+                                session
                             });
                         }
                         Err(e) => self.accept_paused_until = accept_error_backoff(e),

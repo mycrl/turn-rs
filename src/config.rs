@@ -441,6 +441,15 @@ pub struct Log {
     ///
     #[serde(default)]
     pub file_directory: Option<String>,
+    ///
+    /// Seconds between the `stats` lines in the log, 0 for none.
+    ///
+    /// A line holds the gauges and the change of the counters since the previous line, under the
+    /// names the prometheus exporter uses, so the figures can be read from the log without a
+    /// `[prometheus]` section.
+    ///
+    #[serde(default)]
+    pub stats_interval: u32,
 }
 
 impl Log {

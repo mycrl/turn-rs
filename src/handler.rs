@@ -54,7 +54,7 @@ impl Into<sdk::protos::Identifier> for &Identifier {
 pub struct Handler {
     config: Config,
     drain: watch::Receiver<bool>,
-    #[cfg(feature = "api")]
+    #[cfg(any(feature = "api", feature = "prometheus"))]
     statistics: Statistics,
     #[cfg(feature = "api")]
     rpc: Arc<RpcHooksService>,
@@ -69,7 +69,7 @@ impl Handler {
             drain: watch::channel(false).1,
             #[cfg(feature = "api")]
             rpc: RpcHooksService::new(&config).await?.into(),
-            #[cfg(feature = "api")]
+            #[cfg(any(feature = "api", feature = "prometheus"))]
             statistics,
             #[cfg(feature = "api")]
             lookup_guard: LookupGuard::new(
@@ -256,10 +256,12 @@ impl ServiceHandler for Handler {
             port
         );
 
+        // The allocation gauges read this table, so it is kept without `api` too.
+        #[cfg(any(feature = "api", feature = "prometheus"))]
+        self.statistics.register(*id);
+
         #[cfg(feature = "api")]
         {
-            self.statistics.register(*id);
-
             self.rpc
                 .send_event(HooksEvent::Allocated(TurnAllocatedEvent {
                     id: Some(id.into()),
@@ -453,10 +455,11 @@ impl ServiceHandler for Handler {
             username
         );
 
+        #[cfg(any(feature = "api", feature = "prometheus"))]
+        self.statistics.unregister(id);
+
         #[cfg(feature = "api")]
         {
-            self.statistics.unregister(id);
-
             self.rpc.send_event(HooksEvent::Destroy(TurnDestroyEvent {
                 id: Some(id.into()),
                 username: username.to_string(),

@@ -90,6 +90,16 @@ pub async fn start_server_with(config: Config, control: Control) -> anyhow::Resu
         #[cfg(feature = "prometheus")]
         workers.spawn(prometheus::start_server(config.clone()));
 
+        #[cfg(feature = "prometheus")]
+        if config.log.stats_interval > 0 {
+            workers.spawn(prometheus::log_stats(config.log.stats_interval));
+        }
+
+        #[cfg(not(feature = "prometheus"))]
+        if config.log.stats_interval > 0 {
+            log::warn!("log.stats-interval is ignored: built without the prometheus feature");
+        }
+
         #[cfg(feature = "api")]
         workers.spawn(api::start_server(config, service.clone(), statistics));
 

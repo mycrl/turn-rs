@@ -63,6 +63,9 @@ impl ProviderStream for UdpSession {
         // A bigger datagram, relayed from a TCP client, cannot be sent. Dropping it costs only
         // that packet, whereas the error would end the session.
         if buffer.len() > MAX_DATAGRAM_SIZE {
+            #[cfg(feature = "prometheus")]
+            crate::prometheus::METRICS.dropped.udp_oversized.inc();
+
             return Ok(());
         }
 
@@ -126,7 +129,16 @@ impl ProviderServer for UdpServer {
                             }
                             // A full queue only drops this packet; removing the entry would
                             // spawn a second session for the same peer.
-                            _ => return true,
+                            Err(TrySendError::Full(_)) => {
+                                #[cfg(feature = "prometheus")]
+                                crate::prometheus::METRICS
+                                    .dropped
+                                    .udp_source_queue_full
+                                    .inc();
+
+                                return true;
+                            }
+                            Ok(()) => return true,
                         },
                         None => buffer,
                     };
@@ -138,8 +150,8 @@ impl ProviderServer for UdpServer {
                     {
                         #[cfg(feature = "prometheus")]
                         crate::prometheus::METRICS
-                            .dropped_packets
-                            .with_label_values(&["udp-unauthenticated-limit"])
+                            .dropped
+                            .udp_unauthenticated_limit
                             .inc();
 
                         return true;
@@ -241,4 +253,74 @@ impl ProviderServer for UdpServer {
 // truncating it; only that datagram is lost.
 fn is_message_too_long(e: &std::io::Error) -> bool {
     cfg!(windows) && e.raw_os_error() == Some(10040)
+}
+
+#[cfg(all(test, feature = "prometheus"))]
+mod tests {
+    use super::*;
+
+    use std::time::Duration;
+
+    use tokio::time::sleep;
+
+    use crate::{prometheus::METRICS, service::Transport};
+
+    fn dropped(reason: &str) -> u64 {
+        METRICS.dropped_packets.with_label_values(&[reason]).get()
+    }
+
+    async fn bind() -> (UdpServer, SocketAddr) {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = UdpServer::bind(&ServerOptions {
+            transport: Transport::Udp,
+            idle_timeout: 20,
+            max_unauthenticated: 0,
+            reload: None,
+            listen: addr,
+            external: addr,
+            ssl: None,
+            mtu: 1500,
+        })
+        .await
+        .unwrap();
+
+        let local = server.local_addr().unwrap();
+        (server, local)
+    }
+
+    // The session is never accepted, so nothing reads its queue of 100 packets and the rest of
+    // a burst is dropped; each one is counted. No other test fills a source queue.
+    #[tokio::test]
+    async fn a_full_source_queue_is_counted() {
+        let (_server, target) = bind().await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let before = dropped("udp-source-queue-full");
+
+        for _ in 0..150 {
+            client.send_to(&[0u8; 20], target).await.unwrap();
+        }
+
+        sleep(Duration::from_millis(300)).await;
+
+        assert_eq!(dropped("udp-source-queue-full") - before, 50);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_datagram_is_counted() {
+        let (mut server, target) = bind().await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        client.send_to(&[0u8; 20], target).await.unwrap();
+        let Poll::Ready((mut session, _)) = server.accept().await.unwrap() else {
+            panic!("a session is expected");
+        };
+
+        let before = dropped("udp-oversized");
+        session
+            .write(&vec![0u8; MAX_DATAGRAM_SIZE + 1])
+            .await
+            .unwrap();
+
+        assert!(dropped("udp-oversized") - before >= 1);
+    }
 }

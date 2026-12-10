@@ -129,6 +129,7 @@ fn settings_added_since_are_off_without_a_line_in_the_file() {
         assert_eq!(config.server.max_allocations_per_ip, 0, "{name}");
         assert_eq!(config.server.max_unauthenticated_udp_sources, 0, "{name}");
         assert_eq!(config.server.drain_timeout, 0, "{name}");
+        assert_eq!(config.log.stats_interval, 0, "{name}");
         assert!(!config.server.strict_allocate_mismatch, "{name}");
         assert!(!config.auth.static_auth_secret_expiry, "{name}");
 
@@ -153,4 +154,10 @@ fn idle_timeout_is_read_in_both_spellings() {
             assert_eq!(*idle_timeout, 77, "{key} on {transport}");
         }
     }
+}
+
+#[test]
+fn the_stats_interval_is_read_from_the_log_section() {
+    assert_eq!(load("[log]\nstats-interval = 30\n").log.stats_interval, 30);
+    assert_eq!(load("").log.stats_interval, 0);
 }

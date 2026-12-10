@@ -91,10 +91,23 @@ impl Switch {
                 // Reserve before sending so that concurrent senders cannot overshoot.
                 if queue.queued.fetch_add(size, Ordering::Relaxed) + size > QUEUE_BYTES {
                     queue.queued.fetch_sub(size, Ordering::Relaxed);
+
+                    #[cfg(feature = "prometheus")]
+                    crate::prometheus::METRICS.dropped.switch_bytes_full.inc();
                 } else if let Err(e) = queue.sender.try_send(bytes) {
                     queue.queued.fetch_sub(size, Ordering::Relaxed);
                     is_destroy = matches!(e, TrySendError::Closed(_));
+
+                    #[cfg(feature = "prometheus")]
+                    if is_destroy {
+                        crate::prometheus::METRICS.dropped.switch_no_receiver.inc();
+                    } else {
+                        crate::prometheus::METRICS.dropped.switch_queue_full.inc();
+                    }
                 }
+            } else {
+                #[cfg(feature = "prometheus")]
+                crate::prometheus::METRICS.dropped.switch_no_receiver.inc();
             }
         }
 
@@ -112,6 +125,14 @@ impl Switch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "prometheus")]
+    fn dropped(reason: &str) -> u64 {
+        crate::prometheus::METRICS
+            .dropped_packets
+            .with_label_values(&[reason])
+            .get()
+    }
 
     fn id(port: u16) -> Identifier {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -131,9 +152,19 @@ mod tests {
         let switch = Switch::default();
         let mut receiver = switch.get_receiver(id(1));
 
+        #[cfg(feature = "prometheus")]
+        let before = dropped("switch-queue-full");
+
         for _ in 0..5000 {
             switch.send(&id(1), Buffer::with_capacity(8));
         }
+
+        // Every packet that did not fit is counted, and no other test fills a queue by count.
+        #[cfg(feature = "prometheus")]
+        assert_eq!(
+            dropped("switch-queue-full") - before,
+            (5000 - QUEUE_SIZE) as u64
+        );
 
         let mut queued = 0;
         while receiver.try_recv().is_ok() {
@@ -154,6 +185,9 @@ mod tests {
         let switch = Switch::default();
         let mut receiver = switch.get_receiver(id(2));
 
+        #[cfg(feature = "prometheus")]
+        let before = dropped("switch-bytes-full");
+
         for _ in 0..100 {
             let mut buffer = Buffer::new();
             buffer.extend_from_slice(&[0u8; 60_000]);
@@ -161,10 +195,34 @@ mod tests {
         }
 
         let mut bytes = 0;
+        let mut queued = 0;
         while let Ok(buffer) = receiver.try_recv() {
             bytes += buffer.len();
+            queued += 1;
         }
 
-        assert!(bytes > 0 && bytes <= QUEUE_BYTES, "queued {bytes} bytes");
+        #[cfg(feature = "prometheus")]
+        assert_eq!(dropped("switch-bytes-full") - before, (100 - queued) as u64);
+
+        assert!(
+            bytes > 0 && bytes <= QUEUE_BYTES,
+            "queued {queued} packets, {bytes} bytes"
+        );
+    }
+
+    // A packet for a connection that is gone is dropped, and says so. Other tests send to
+    // missing receivers too, so only a lower bound holds.
+    #[cfg(feature = "prometheus")]
+    #[tokio::test]
+    async fn a_missing_or_closed_receiver_is_counted() {
+        let switch = Switch::default();
+        let before = dropped("switch-no-receiver");
+
+        switch.send(&id(3), Buffer::with_capacity(8));
+        assert!(dropped("switch-no-receiver") - before >= 1);
+
+        drop(switch.get_receiver(id(4)));
+        switch.send(&id(4), Buffer::with_capacity(8));
+        assert!(dropped("switch-no-receiver") - before >= 2);
     }
 }

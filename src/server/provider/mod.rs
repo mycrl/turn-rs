@@ -1,3 +1,5 @@
+#[cfg(feature = "ssl")]
+mod certificate;
 pub mod tcp;
 pub mod udp;
 
@@ -72,6 +74,15 @@ pub trait ProviderServer: Sized + Send {
                 options.listen,
                 options.external,
             );
+
+            // The gauge reads 0 from the start instead of being absent until an allocation.
+            #[cfg(feature = "prometheus")]
+            crate::prometheus::METRICS.allocations(&Identifier {
+                source: local_addr,
+                interface: local_addr,
+                external: options.external,
+                transport,
+            });
 
             while let Ok(poll) = listener.accept().await {
                 let Poll::Ready((mut socket, address)) = poll else {
@@ -641,9 +652,23 @@ mod tests {
             let mut c = Client::udp(addr).await;
             let mut d = Client::udp(addr).await;
 
+            #[cfg(feature = "prometheus")]
+            let dropped = || {
+                crate::prometheus::METRICS
+                    .dropped_packets
+                    .with_label_values(&["udp-unauthenticated-limit"])
+                    .get()
+            };
+            #[cfg(feature = "prometheus")]
+            let before = dropped();
+
             assert!(a.answered(&challenge).await);
             assert!(b.answered(&challenge).await);
             assert!(!c.answered(&challenge).await);
+
+            // Only this test sets a limit, so the one refused packet is the whole increase.
+            #[cfg(feature = "prometheus")]
+            assert_eq!(dropped() - before, 1);
 
             a.allocate().await;
             assert!(c.answered(&challenge).await);
