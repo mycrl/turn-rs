@@ -566,13 +566,36 @@ async fn unknown_optional_and_unimplemented_known_attributes_are_accepted() {
 }
 
 #[tokio::test]
-async fn binding_ignores_unknown_required_attributes() {
+async fn binding_returns_420_for_unknown_required_attributes() {
     let service = service();
     let id = identifier(8080);
 
-    // RFC 3489 CHANGE-REQUEST, still sent by classic STUN tools.
+    // CHANGE-REQUEST is reserved by modern STUN but remains a classic compatibility exception.
     let request = signed_with_raw(&service, &id, BINDING_REQUEST, &[(0x0003, &[0; 4])], |_| {});
     let response = route(&service, id, &request).await;
+    assert_eq!(response.error(), Some(420));
+
+    let request = signed_with_raw(&service, &id, BINDING_REQUEST, &[(0x7FAA, &[1, 2])], |_| {});
+    let response = route(&service, id, &request).await;
+    assert_eq!(response.error(), Some(420));
+
+    let mut decoder = Decoder::default();
+    let message = decoder
+        .decode(&response.bytes)
+        .unwrap()
+        .into_message()
+        .unwrap();
+    assert_eq!(message.get::<UnknownAttributes>(), Some(vec![0x7FAA]));
+}
+
+#[tokio::test]
+async fn classic_binding_keeps_change_request_compatibility() {
+    let service = service();
+    let mut request = classic(0x0001);
+    request.extend_from_slice(&[0x00, 0x03, 0x00, 0x04, 0, 0, 0, 0]);
+    request[2..4].copy_from_slice(&8u16.to_be_bytes());
+
+    let response = route(&service, identifier(8080), &request).await;
     assert_eq!(response.error(), None);
     assert!(response.result.is_some());
 }

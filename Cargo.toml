@@ -1,6 +1,6 @@
 [package]
 name = "turn-server"
-version = "4.1.6"
+version = "5.0.0-alpha.1"
 edition = "2024"
 authors = ["mycrl <lepidodendraceae@gmail.com>"]
 description = "A pure rust-implemented turn server."
@@ -49,8 +49,14 @@ rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "
 name = "stun"
 harness = false
 
+[[bench]]
+name = "relay"
+harness = false
+required-features = ["bench"]
+
 [features]
 default = ["udp", "tcp", "ssl", "api", "prometheus"]
+bench = []
 tcp = []
 udp = []
 ssl = ["dep:tokio-rustls", "tonic?/tls-aws-lc", "axum-server?/tls-rustls"]
@@ -61,7 +67,7 @@ prometheus = ["dep:axum", "dep:axum-server", "dep:serde_json", "dep:prometheus"]
 debug-assertions = false
 overflow-checks = false
 strip = "debuginfo"
-panic = "unwind"
+panic = "abort"
 debug = false
 lto = true
 codegen-units = 1

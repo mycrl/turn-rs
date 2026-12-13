@@ -1,4 +1,4 @@
-﻿pub mod ports;
+pub mod ports;
 
 use super::{
     ServiceHandler, Transport,
@@ -8,7 +8,6 @@ use super::{
 use crate::codec::{crypto::Password, message::attributes::PasswordAlgorithm};
 
 use std::{
-    hash::Hash,
     net::{IpAddr, SocketAddr},
     ops::{Deref, DerefMut},
     sync::{
@@ -40,7 +39,7 @@ pub struct Identifier {
 ///
 /// So here the HashMap is rewrapped to allocate a large capacity (number of
 /// ports that can be allocated) at the default creation time as well.
-pub struct Table<K, V>(HashMap<K, V>);
+pub(crate) struct Table<K, V>(HashMap<K, V>);
 
 impl<K, V> Default for Table<K, V> {
     fn default() -> Self {
@@ -68,20 +67,33 @@ impl<K, V> DerefMut for Table<K, V> {
     }
 }
 
-/// Used to lengthen the timing of the release of a readable lock guard and to
-/// provide a more convenient way for external access to the lock's internal
-/// data.
-pub struct ReadLock<'a, 'b, K, R> {
-    pub key: &'a K,
-    pub lock: RwLockReadGuard<'b, R>,
+/// The session lookup and port reverse lookup share one read-mostly lock. Relay routing needs
+/// both on every ChannelData packet, so splitting them would double lock traffic.
+#[derive(Default)]
+struct SessionRegistry {
+    sessions: Table<Identifier, Session>,
+    ports: Table<u16, Identifier>,
 }
 
-impl<'a, 'b, K, V> ReadLock<'a, 'b, K, Table<K, V>>
-where
-    K: Eq + Hash,
-{
-    pub fn get_ref(&self) -> Option<&V> {
-        self.lock.get(self.key)
+/// A read-only view of the session registry for one identifier.
+pub struct SessionRead<'a> {
+    lock: RwLockReadGuard<'a, SessionRegistry>,
+    key: Identifier,
+}
+
+impl SessionRead<'_> {
+    pub fn get_ref(&self) -> Option<&Session> {
+        self.lock.sessions.get(&self.key)
+    }
+
+    /// The session that currently owns an allocated relay port.
+    pub fn port_owner(&self, port: u16) -> Option<&Identifier> {
+        self.lock.ports.get(&port)
+    }
+
+    /// All relay ports currently assigned to sessions.
+    pub fn ports(&self) -> impl Iterator<Item = (u16, &Identifier)> {
+        self.lock.ports.iter().map(|(port, owner)| (*port, owner))
     }
 }
 
@@ -127,6 +139,22 @@ pub const CHANNEL_LIFETIME: u64 = 600;
 /// The request's username differs from the one the allocation was created with (441).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WrongCredentials;
+
+/// How a request nonce relates to the current session challenge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonceStatus {
+    Valid,
+    Invalid,
+    Stale,
+}
+
+/// Password information returned by the authentication read fast path.
+pub(crate) struct CredentialLookup {
+    pub password: Password,
+    pub nonce: NonceStatus,
+    /// The password came from an already authenticated session, so no write-back is needed.
+    pub cached: bool,
+}
 
 /// Why a permission or channel binding was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,12 +267,6 @@ pub enum Session {
         allocated_port: Option<u16>,
         /// The IP address of the relayed transport address given to the client, once allocated.
         relayed_ip: Option<IpAddr>,
-        /// Peer ports named in permissions and the sessions that owned them then. Only the
-        /// management API reads this; relaying uses `permissions`.
-        port_relay_table: HashMap</* port */ u16, Identifier>,
-        /// Bound channels and the sessions that owned the peer port then. Only the management API
-        /// reads this; relaying uses `channels`.
-        channel_relay_table: HashMap</* channel */ u16, Identifier>,
         /// Permitted peer IP addresses and when each permission expires.
         permissions: HashMap<IpAddr, u64>,
         /// Bound channels: the peer transport address and when the binding expires.
@@ -272,17 +294,39 @@ impl Session {
     }
 }
 
+fn session_nonce_status(session: &Session, nonce: &str, now: u64) -> NonceStatus {
+    match session {
+        Session::New {
+            nonce: current,
+            nonce_expires,
+            ..
+        }
+        | Session::Authenticated {
+            nonce: current,
+            nonce_expires,
+            ..
+        } => nonce_status(nonce, current, *nonce_expires, now),
+    }
+}
+
+fn nonce_status(nonce: &str, current: &str, expires: u64, now: u64) -> NonceStatus {
+    if expires <= now {
+        NonceStatus::Stale
+    } else if nonce == current {
+        NonceStatus::Valid
+    } else {
+        NonceStatus::Invalid
+    }
+}
+
 pub struct SessionManagerOptions<T> {
     pub port_range: PortRange,
     pub handler: T,
 }
 
 pub struct SessionManager<T> {
-    sessions: RwLock<Table<Identifier, Session>>,
+    registry: RwLock<SessionRegistry>,
     port_allocator: Mutex<PortAllocator>,
-    // Records the sessions corresponding to each assigned port, which will be needed when looking
-    // up sessions assigned to this port based on the port number.
-    port_mapping_table: RwLock<Table</* port */ u16, Identifier>>,
     // The success response of each live allocation's Allocate, to answer its retransmissions.
     allocate_replies: Mutex<HashMap<Identifier, AllocateReply>>,
     timer: Timer,
@@ -296,9 +340,8 @@ where
     pub fn new(options: SessionManagerOptions<T>) -> Arc<Self> {
         let this = Arc::new(Self {
             port_allocator: Mutex::new(PortAllocator::new(options.port_range)),
-            port_mapping_table: RwLock::new(Table::default()),
             allocate_replies: Mutex::new(HashMap::new()),
-            sessions: RwLock::new(Table::default()),
+            registry: RwLock::new(SessionRegistry::default()),
             timer: Timer::default(),
             handler: options.handler,
         });
@@ -317,8 +360,9 @@ where
                 {
                     // Finds sessions that have expired.
                     {
-                        this.sessions
+                        this.registry
                             .read()
+                            .sessions
                             .iter()
                             .filter(|(_, v)| match v {
                                 Session::New { expires, .. }
@@ -343,9 +387,8 @@ where
     }
 
     fn remove_session(&self, identifiers: &[Identifier]) {
-        let mut sessions = self.sessions.write();
+        let mut registry = self.registry.write();
         let mut port_allocator = self.port_allocator.lock();
-        let mut port_mapping_table = self.port_mapping_table.write();
         let mut allocate_replies = self.allocate_replies.lock();
 
         identifiers.iter().for_each(|k| {
@@ -355,12 +398,12 @@ where
                 allocated_port,
                 username,
                 ..
-            }) = sessions.remove(k)
+            }) = registry.sessions.remove(k)
             {
                 // Removes the session-bound port from the port binding table and
                 // releases the port back into the allocation pool.
                 if let Some(port) = allocated_port {
-                    port_mapping_table.remove(&port);
+                    registry.ports.remove(&port);
                     port_allocator.deallocate(port);
                 }
 
@@ -432,53 +475,48 @@ where
     ///     let lock = sessions.get_session(&identifier);
     ///     let session = lock.get_ref().unwrap();
     ///     match session {
-    ///         Session::Authenticated { username, allocated_port, channel_relay_table, .. } => {
+    ///         Session::Authenticated { username, allocated_port, channels, .. } => {
     ///             assert_eq!(username, "test");
     ///             assert_eq!(allocated_port, &None);
-    ///             assert_eq!(channel_relay_table.len(), 0);
+    ///             assert_eq!(channels.len(), 0);
     ///         }
     ///         _ => panic!("Expected authenticated session"),
     ///     }
     /// }
     /// ```
-    pub fn get_session_or_default<'a, 'b>(
-        &'a self,
-        key: &'b Identifier,
-    ) -> ReadLock<'b, 'a, Identifier, Table<Identifier, Session>> {
+    pub fn get_session_or_default(&self, key: &Identifier) -> SessionRead<'_> {
         {
-            let lock = self.sessions.read();
+            let lock = self.registry.read();
 
-            if lock.contains_key(key) {
-                return ReadLock { lock, key };
+            if lock.sessions.contains_key(key) {
+                return SessionRead { lock, key: *key };
             }
         }
 
         {
-            self.sessions.write().insert(
-                *key,
-                Session::New {
+            self.registry
+                .write()
+                .sessions
+                .entry(*key)
+                .or_insert_with(|| Session::New {
                     // A random string of length 16.
                     nonce: generate_nonce(),
                     nonce_expires: self.timer.get() + NONCE_LIFETIME,
                     // Current time stacks for DEFAULT_SESSION_LIFETIME seconds.
                     expires: self.timer.get() + DEFAULT_SESSION_LIFETIME,
-                },
-            );
+                });
         }
 
-        ReadLock {
-            lock: self.sessions.read(),
-            key,
+        SessionRead {
+            lock: self.registry.read(),
+            key: *key,
         }
     }
 
-    pub fn get_session<'a, 'b>(
-        &'a self,
-        key: &'b Identifier,
-    ) -> ReadLock<'b, 'a, Identifier, Table<Identifier, Session>> {
-        ReadLock {
-            lock: self.sessions.read(),
-            key,
+    pub fn get_session(&self, key: &Identifier) -> SessionRead<'_> {
+        SessionRead {
+            lock: self.registry.read(),
+            key: *key,
         }
     }
 
@@ -561,7 +599,7 @@ where
             username: current,
             password,
             ..
-        }) = self.sessions.read().get(identifier)
+        }) = self.registry.read().sessions.get(identifier)
             && current == username
             && matches!(
                 (password, algorithm),
@@ -575,6 +613,59 @@ where
         self.handler
             .get_password(identifier, username, algorithm)
             .await
+    }
+
+    /// Get credentials and nonce status with one registry read on the common cached path.
+    pub(crate) async fn credential(
+        &self,
+        identifier: &Identifier,
+        username: &str,
+        algorithm: PasswordAlgorithm,
+        nonce: &str,
+    ) -> Option<CredentialLookup> {
+        let status = {
+            let registry = self.registry.read();
+            let now = self.timer.get();
+
+            if let Some(Session::Authenticated {
+                username: current,
+                password,
+                nonce: expected,
+                nonce_expires,
+                ..
+            }) = registry.sessions.get(identifier)
+                && current == username
+                && matches!(
+                    (password, algorithm),
+                    (Password::Md5(_), PasswordAlgorithm::Md5)
+                        | (Password::Sha256(_), PasswordAlgorithm::Sha256)
+                )
+            {
+                return Some(CredentialLookup {
+                    password: *password,
+                    nonce: nonce_status(nonce, expected, *nonce_expires, now),
+                    cached: true,
+                });
+            }
+
+            registry
+                .sessions
+                .get(identifier)
+                .map_or(NonceStatus::Stale, |session| {
+                    session_nonce_status(session, nonce, now)
+                })
+        };
+
+        let password = self
+            .handler
+            .get_password(identifier, username, algorithm)
+            .await?;
+
+        Some(CredentialLookup {
+            password,
+            nonce: status,
+            cached: false,
+        })
     }
 
     /// The password of `username` in its RFC 8265 processed form, see
@@ -599,9 +690,24 @@ where
         username: &str,
         password: Password,
     ) -> Result<(), WrongCredentials> {
-        let mut lock = self.sessions.write();
+        {
+            let lock = self.registry.read();
 
-        match lock.get(identifier) {
+            match lock.sessions.get(identifier) {
+                Some(Session::Authenticated {
+                    username: current, ..
+                }) if current == username => return Ok(()),
+                Some(Session::Authenticated {
+                    allocated_port: Some(_),
+                    ..
+                }) => return Err(WrongCredentials),
+                _ => (),
+            }
+        }
+
+        let mut lock = self.registry.write();
+        let now = self.timer.get();
+        match lock.sessions.get(identifier) {
             Some(Session::Authenticated {
                 username: current, ..
             }) if current == username => return Ok(()),
@@ -612,8 +718,7 @@ where
             _ => (),
         }
 
-        let now = self.timer.get();
-        let (nonce, nonce_expires) = match lock.remove(identifier) {
+        let (nonce, nonce_expires) = match lock.sessions.remove(identifier) {
             Some(
                 Session::New {
                     nonce,
@@ -629,11 +734,9 @@ where
             None => (generate_nonce(), now + NONCE_LIFETIME),
         };
 
-        lock.insert(
+        lock.sessions.insert(
             *identifier,
             Session::Authenticated {
-                port_relay_table: HashMap::with_capacity(10),
-                channel_relay_table: HashMap::with_capacity(10),
                 permissions: HashMap::with_capacity(10),
                 channels: HashMap::with_capacity(10),
                 expires: now + DEFAULT_SESSION_LIFETIME,
@@ -649,36 +752,44 @@ where
         Ok(())
     }
 
-    /// Whether `nonce` is the session's current nonce. An expired nonce is replaced, so the 438
-    /// response carries a fresh one.
-    pub fn check_nonce(&self, identifier: &Identifier, nonce: &str) -> bool {
+    /// How `nonce` relates to the current session challenge, without taking a write lock.
+    pub fn check_nonce(&self, identifier: &Identifier, nonce: &str) -> NonceStatus {
         let now = self.timer.get();
-        let mut lock = self.sessions.write();
+        self.registry
+            .read()
+            .sessions
+            .get(identifier)
+            .map_or(NonceStatus::Stale, |session| {
+                session_nonce_status(session, nonce, now)
+            })
+    }
+
+    /// Replace an expired nonce. The write lock is taken only after the caller has verified the
+    /// message integrity and knows the nonce is stale.
+    pub fn rotate_stale_nonce(&self, identifier: &Identifier) {
+        let now = self.timer.get();
+        let mut lock = self.registry.write();
 
         let Some(
             Session::New {
-                nonce: current,
+                nonce,
                 nonce_expires,
                 ..
             }
             | Session::Authenticated {
-                nonce: current,
+                nonce,
                 nonce_expires,
                 ..
             },
-        ) = lock.get_mut(identifier)
+        ) = lock.sessions.get_mut(identifier)
         else {
-            return false;
+            return;
         };
 
         if *nonce_expires <= now {
-            *current = generate_nonce();
+            *nonce = generate_nonce();
             *nonce_expires = now + NONCE_LIFETIME;
-
-            return false;
         }
-
-        current == nonce
     }
 
     pub fn allocated(&self) -> usize {
@@ -688,7 +799,7 @@ where
     /// Whether the 5-tuple holds a live allocation.
     pub fn has_allocation(&self, identifier: &Identifier) -> bool {
         matches!(
-            self.sessions.read().get(identifier),
+            self.registry.read().sessions.get(identifier),
             Some(Session::Authenticated {
                 allocated_port: Some(_),
                 ..
@@ -743,10 +854,10 @@ where
     ///     let lock = sessions.get_session(&identifier);
     ///     let session = lock.get_ref().unwrap();
     ///     match session {
-    ///         Session::Authenticated { username, allocated_port, channel_relay_table, .. } => {
+    ///         Session::Authenticated { username, allocated_port, channels, .. } => {
     ///             assert_eq!(username, "test");
     ///             assert_eq!(allocated_port, &None);
-    ///             assert_eq!(channel_relay_table.len(), 0);
+    ///             assert_eq!(channels.len(), 0);
     ///         }
     ///         _ => panic!("Expected authenticated session"),
     ///     }
@@ -757,10 +868,10 @@ where
     ///     let lock = sessions.get_session(&identifier);
     ///     let session = lock.get_ref().unwrap();
     ///     match session {
-    ///         Session::Authenticated { username, allocated_port, channel_relay_table, .. } => {
+    ///         Session::Authenticated { username, allocated_port, channels, .. } => {
     ///             assert_eq!(username, "test");
     ///             assert_eq!(allocated_port, &Some(port));
-    ///             assert_eq!(channel_relay_table.len(), 0);
+    ///             assert_eq!(channels.len(), 0);
     ///         }
     ///         _ => panic!("Expected authenticated session"),
     ///     }
@@ -795,7 +906,7 @@ where
     ///
     /// Peers see relayed data coming from this address, so it must not change.
     pub fn relayed_ip(&self, identifier: &Identifier, ip: IpAddr) -> IpAddr {
-        match self.sessions.write().get_mut(identifier) {
+        match self.registry.write().sessions.get_mut(identifier) {
             Some(Session::Authenticated { relayed_ip, .. }) => *relayed_ip.get_or_insert(ip),
             _ => ip,
         }
@@ -810,10 +921,10 @@ where
         response: &[u8],
     ) {
         // The read lock keeps the allocation from being removed, and its reply cleared, meanwhile.
-        let sessions = self.sessions.read();
+        let registry = self.registry.read();
 
         if matches!(
-            sessions.get(identifier),
+            registry.sessions.get(identifier),
             Some(Session::Authenticated {
                 allocated_port: Some(_),
                 ..
@@ -835,9 +946,9 @@ where
         identifier: &Identifier,
         lifetime: Option<u32>,
     ) -> Result<u16, AllocateError> {
-        let mut lock = self.sessions.write();
+        let mut registry = self.registry.write();
 
-        let username = match lock.get(identifier) {
+        let username = match registry.sessions.get(identifier) {
             // A re-allocation is not a new one for the quotas.
             Some(Session::Authenticated {
                 allocated_port: Some(port),
@@ -855,7 +966,7 @@ where
         if per_user > 0 || per_ip > 0 {
             let (mut by_user, mut by_ip) = (0, 0);
 
-            for (id, session) in lock.iter() {
+            for (id, session) in registry.sessions.iter() {
                 if let Session::Authenticated {
                     username: holder,
                     allocated_port: Some(_),
@@ -876,7 +987,7 @@ where
             allocated_port,
             expires,
             ..
-        }) = lock.get_mut(identifier)
+        }) = registry.sessions.get_mut(identifier)
         else {
             return Err(AllocateError::NoSession);
         };
@@ -891,8 +1002,7 @@ where
         *expires =
             self.timer.get() + clamp_lifetime_within(lifetime, self.handler.max_lifetime()) as u64;
 
-        // Write the allocation port binding table.
-        self.port_mapping_table.write().insert(port, *identifier);
+        registry.ports.insert(port, *identifier);
         Ok(port)
     }
 
@@ -903,28 +1013,21 @@ where
         peers: &[SocketAddr],
     ) -> Result<(), BindError> {
         let now = self.timer.get();
-        let mut sessions = self.sessions.write();
+        let mut registry = self.registry.write();
 
         let Some(Session::Authenticated {
             allocated_port: Some(_),
             permissions,
-            port_relay_table,
             ..
-        }) = sessions.get_mut(identifier)
+        }) = registry.sessions.get_mut(identifier)
         else {
             return Err(BindError::NoAllocation);
         };
 
         permissions.retain(|_, expires| *expires > now);
 
-        let port_mapping_table = self.port_mapping_table.read();
         for peer in peers {
             permissions.insert(peer.ip(), now + PERMISSION_LIFETIME);
-
-            // Only reported by the management API.
-            if let Some(owner) = port_mapping_table.get(&peer.port()) {
-                port_relay_table.insert(peer.port(), *owner);
-            }
         }
 
         Ok(())
@@ -938,22 +1041,19 @@ where
         channel: u16,
     ) -> Result<(), BindError> {
         let now = self.timer.get();
-        let mut sessions = self.sessions.write();
+        let mut registry = self.registry.write();
 
         let Some(Session::Authenticated {
             allocated_port: Some(_),
             permissions,
             channels,
-            port_relay_table,
-            channel_relay_table,
             ..
-        }) = sessions.get_mut(identifier)
+        }) = registry.sessions.get_mut(identifier)
         else {
             return Err(BindError::NoAllocation);
         };
 
         channels.retain(|_, (_, expires)| *expires > now);
-        channel_relay_table.retain(|number, _| channels.contains_key(number));
 
         // A channel and a peer may each be bound only to each other.
         if channels
@@ -968,12 +1068,6 @@ where
         permissions.retain(|_, expires| *expires > now);
         permissions.insert(peer.ip(), now + PERMISSION_LIFETIME);
 
-        // Only reported by the management API.
-        if let Some(owner) = self.port_mapping_table.read().get(&peer.port()) {
-            channel_relay_table.insert(channel, *owner);
-            port_relay_table.insert(peer.port(), *owner);
-        }
-
         Ok(())
     }
 
@@ -982,13 +1076,14 @@ where
     /// The sender needs a permission for the peer's IP address.
     pub fn relay(&self, identifier: &Identifier, peer: SocketAddr) -> Option<Relay> {
         let now = self.timer.get();
-        let sessions = self.sessions.read();
+        let registry = self.registry.read();
 
         let Session::Authenticated {
             allocated_port,
+            relayed_ip,
             permissions,
             ..
-        } = sessions.get(identifier)?
+        } = registry.sessions.get(identifier)?
         else {
             return None;
         };
@@ -1000,19 +1095,27 @@ where
             return None;
         }
 
-        self.deliver(&sessions, identifier, (*allocated_port)?, peer, now)
+        self.deliver(
+            &registry,
+            identifier,
+            (*allocated_port)?,
+            relayed_ip.unwrap_or(identifier.external.ip()),
+            peer,
+            now,
+        )
     }
 
     /// Route ChannelData that `identifier` sends on `channel` (RFC 8656 §12.6).
     pub fn relay_channel(&self, identifier: &Identifier, channel: u16) -> Option<Relay> {
         let now = self.timer.get();
-        let sessions = self.sessions.read();
+        let registry = self.registry.read();
 
         let Session::Authenticated {
             allocated_port,
+            relayed_ip,
             channels,
             ..
-        } = sessions.get(identifier)?
+        } = registry.sessions.get(identifier)?
         else {
             return None;
         };
@@ -1022,20 +1125,28 @@ where
             return None;
         }
 
-        self.deliver(&sessions, identifier, (*allocated_port)?, *peer, now)
+        self.deliver(
+            &registry,
+            identifier,
+            (*allocated_port)?,
+            relayed_ip.unwrap_or(identifier.external.ip()),
+            *peer,
+            now,
+        )
     }
 
     // Data arriving on the peer's relayed address (RFC 8656 §11.3): the receiving allocation
     // must permit the sender's relayed address, and uses its channel to the sender if it has one.
     fn deliver(
         &self,
-        sessions: &Table<Identifier, Session>,
+        registry: &SessionRegistry,
         identifier: &Identifier,
         local_port: u16,
+        source_ip: IpAddr,
         peer: SocketAddr,
         now: u64,
     ) -> Option<Relay> {
-        let receiver = *self.port_mapping_table.read().get(&peer.port())?;
+        let receiver = *registry.ports.get(&peer.port())?;
         if receiver == *identifier {
             return None;
         }
@@ -1044,21 +1155,13 @@ where
             permissions,
             channels,
             ..
-        } = sessions.get(&receiver)?
+        } = registry.sessions.get(&receiver)?
         else {
             return None;
         };
 
         // Data comes from the relayed address the sender was given, which may differ from the
         // address its connection reached the server on.
-        let source_ip = match sessions.get(identifier) {
-            Some(Session::Authenticated {
-                relayed_ip: Some(ip),
-                ..
-            }) => *ip,
-            _ => identifier.external.ip(),
-        };
-
         let source = SocketAddr::new(source_ip, local_port);
         if !permissions
             .get(&source.ip())
@@ -1165,7 +1268,7 @@ where
         if lifetime == 0 {
             self.remove_session(&[*identifier]);
         } else if let Some(Session::Authenticated { expires, .. }) =
-            self.sessions.write().get_mut(identifier)
+            self.registry.write().sessions.get_mut(identifier)
         {
             *expires = self.timer.get() + lifetime as u64;
         } else {
@@ -1183,13 +1286,13 @@ where
         requested: Option<u32>,
     ) -> Option<u32> {
         {
-            let mut sessions = self.sessions.write();
+            let mut registry = self.registry.write();
 
             let Some(Session::Authenticated {
                 allocated_port: Some(_),
                 expires,
                 ..
-            }) = sessions.get_mut(identifier)
+            }) = registry.sessions.get_mut(identifier)
             else {
                 return None;
             };
@@ -1246,4 +1349,69 @@ fn generate_nonce() -> String {
 pub const NONCE_COOKIE: &str = "obMatJos2gAAA";
 
 #[cfg(test)]
-mod stateful;
+mod auth_tests {
+    use super::*;
+    use crate::codec::crypto::generate_password;
+    use pollster::block_on;
+
+    #[derive(Clone)]
+    struct Handler;
+
+    impl ServiceHandler for Handler {
+        async fn get_password(
+            &self,
+            _: &Identifier,
+            username: &str,
+            algorithm: PasswordAlgorithm,
+        ) -> Option<Password> {
+            Some(generate_password(username, "pass", "realm", algorithm))
+        }
+    }
+
+    fn manager() -> Arc<SessionManager<Handler>> {
+        SessionManager::new(SessionManagerOptions {
+            port_range: (49152..65535).into(),
+            handler: Handler,
+        })
+    }
+
+    fn identifier() -> Identifier {
+        let server = "127.0.0.1:3478".parse().unwrap();
+
+        Identifier {
+            source: "127.0.0.1:6000".parse().unwrap(),
+            external: server,
+            interface: server,
+            transport: Transport::Udp,
+        }
+    }
+
+    #[test]
+    fn cached_authentication_never_needs_a_write_lock() {
+        let manager = manager();
+        let id = identifier();
+
+        block_on(manager.get_password(&id, "user", PasswordAlgorithm::Md5)).unwrap();
+        let nonce = manager
+            .get_session(&id)
+            .get_ref()
+            .unwrap()
+            .nonce()
+            .to_string();
+
+        // Holding a read guard would deadlock if any fast path tried to take the write lock.
+        let registry = manager.registry.read();
+        assert_eq!(manager.check_nonce(&id, &nonce), NonceStatus::Valid);
+
+        let credential =
+            block_on(manager.credential(&id, "user", PasswordAlgorithm::Md5, &nonce)).unwrap();
+        assert!(credential.cached);
+        assert!(
+            manager
+                .authenticate(&id, "user", credential.password)
+                .is_ok()
+        );
+
+        drop(registry);
+    }
+}

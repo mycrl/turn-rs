@@ -987,7 +987,9 @@ impl<'a> Attribute<'a> for UnknownAttributes {
 
     fn deserialize(bytes: &'a [u8], _: &'a [u8]) -> Result<Self::Item, Self::Error> {
         Ok(bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|it| u16::from_be_bytes([it[0], it[1]]))
             .collect())
     }

@@ -174,7 +174,7 @@ impl Default for PortAllocator {
 impl PortAllocator {
     pub fn new(port_range: PortRange) -> Self {
         let capacity = port_range.size();
-        let bucket_size = (capacity + 63) / 64;
+        let bucket_size = capacity.div_ceil(64);
         let tail_bits = capacity % 64;
         let bit_len = if tail_bits == 0 { 64 } else { tail_bits } as u32;
 

@@ -69,7 +69,6 @@ pub struct Dropped {
     pub udp_source_queue_full: IntCounter,
     pub udp_oversized: IntCounter,
     pub switch_queue_full: IntCounter,
-    pub switch_bytes_full: IntCounter,
     pub switch_no_receiver: IntCounter,
 }
 
@@ -137,7 +136,6 @@ impl Metrics {
                     .with_label_values(&["udp-source-queue-full"]),
                 udp_oversized: dropped_packets.with_label_values(&["udp-oversized"]),
                 switch_queue_full: dropped_packets.with_label_values(&["switch-queue-full"]),
-                switch_bytes_full: dropped_packets.with_label_values(&["switch-bytes-full"]),
                 switch_no_receiver: dropped_packets.with_label_values(&["switch-no-receiver"]),
             },
             dropped_packets,

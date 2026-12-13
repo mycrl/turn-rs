@@ -363,7 +363,6 @@ async fn metrics_start_at_zero_and_follow_an_allocation() {
         "udp-source-queue-full",
         "udp-oversized",
         "switch-queue-full",
-        "switch-bytes-full",
         "switch-no-receiver",
     ] {
         assert_eq!(

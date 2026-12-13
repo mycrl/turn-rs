@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 
 use ahash::{HashMap, HashMapExt};
 use parking_lot::RwLock;
@@ -9,37 +6,26 @@ use tokio::sync::mpsc::{Receiver, Sender, channel, error::TrySendError};
 
 use crate::{server::buffer::Buffer, service::session::Identifier};
 
-/// Packets queued for one connection before further ones are dropped.
-pub const QUEUE_SIZE: usize = 512;
-
-/// Bytes queued for one connection before further packets are dropped: a TCP frame is up to
-/// 64 KiB, so the packet count alone would allow tens of MiB.
-pub const QUEUE_BYTES: usize = 1024 * 1024;
+/// Packets queued for one connection before further ones are dropped. With the maximum 64 KiB
+/// STUN frame this bounds one connection to about 2 MiB.
+pub const QUEUE_SIZE: usize = 32;
 
 pub struct SwitchSender {
     sender: Sender<Buffer>,
-    queued: Arc<AtomicUsize>,
 }
 
 pub struct SwitchReceiver {
     receiver: Receiver<Buffer>,
-    queued: Arc<AtomicUsize>,
 }
 
 impl SwitchReceiver {
     pub async fn recv(&mut self) -> Option<Buffer> {
-        let bytes = self.receiver.recv().await?;
-        self.queued.fetch_sub(bytes.len(), Ordering::Relaxed);
-
-        Some(bytes)
+        self.receiver.recv().await
     }
 
     #[cfg(test)]
     fn try_recv(&mut self) -> Result<Buffer, tokio::sync::mpsc::error::TryRecvError> {
-        let bytes = self.receiver.try_recv()?;
-        self.queued.fetch_sub(bytes.len(), Ordering::Relaxed);
-
-        Ok(bytes)
+        self.receiver.try_recv()
     }
 }
 
@@ -60,17 +46,9 @@ impl Switch {
     /// the data forwarded to this socket can be obtained by routing.
     pub fn get_receiver(&self, id: Identifier) -> SwitchReceiver {
         let (sender, receiver) = channel(QUEUE_SIZE);
-        let queued = Arc::new(AtomicUsize::new(0));
+        self.0.write().insert(id, SwitchSender { sender });
 
-        self.0.write().insert(
-            id,
-            SwitchSender {
-                queued: queued.clone(),
-                sender,
-            },
-        );
-
-        SwitchReceiver { receiver, queued }
+        SwitchReceiver { receiver }
     }
 
     /// Send data to dispatcher.
@@ -79,23 +57,14 @@ impl Switch {
     /// is forwarded to the corresponding socket. However, it should be noted
     /// that calling this function will not notify whether the socket exists.
     /// If it does not exist, the data will be discarded by default. So will it be when the
-    /// socket's queue is full (in packets or bytes), because it cannot keep up (for instance a
-    /// TCP client that stopped reading) and memory must not grow with it.
+    /// socket's queue is full, because it cannot keep up (for instance a TCP client that stopped
+    /// reading) and memory must not grow with it.
     pub fn send(&self, id: &Identifier, bytes: Buffer) {
         let mut is_destroy = false;
 
         {
             if let Some(queue) = self.0.read().get(id) {
-                let size = bytes.len();
-
-                // Reserve before sending so that concurrent senders cannot overshoot.
-                if queue.queued.fetch_add(size, Ordering::Relaxed) + size > QUEUE_BYTES {
-                    queue.queued.fetch_sub(size, Ordering::Relaxed);
-
-                    #[cfg(feature = "prometheus")]
-                    crate::prometheus::METRICS.dropped.switch_bytes_full.inc();
-                } else if let Err(e) = queue.sender.try_send(bytes) {
-                    queue.queued.fetch_sub(size, Ordering::Relaxed);
+                if let Err(e) = queue.sender.try_send(bytes) {
                     is_destroy = matches!(e, TrySendError::Closed(_));
 
                     #[cfg(feature = "prometheus")]
@@ -176,38 +145,6 @@ mod tests {
         // Reading makes room again.
         switch.send(&id(1), Buffer::with_capacity(8));
         assert!(receiver.try_recv().is_ok());
-    }
-
-    // A TCP frame is up to 64 KiB, so a count limit alone would let a non-reading connection
-    // hold tens of MiB.
-    #[tokio::test]
-    async fn full_queue_is_bounded_in_bytes() {
-        let switch = Switch::default();
-        let mut receiver = switch.get_receiver(id(2));
-
-        #[cfg(feature = "prometheus")]
-        let before = dropped("switch-bytes-full");
-
-        for _ in 0..100 {
-            let mut buffer = Buffer::new();
-            buffer.extend_from_slice(&[0u8; 60_000]);
-            switch.send(&id(2), buffer);
-        }
-
-        let mut bytes = 0;
-        let mut queued = 0;
-        while let Ok(buffer) = receiver.try_recv() {
-            bytes += buffer.len();
-            queued += 1;
-        }
-
-        #[cfg(feature = "prometheus")]
-        assert_eq!(dropped("switch-bytes-full") - before, (100 - queued) as u64);
-
-        assert!(
-            bytes > 0 && bytes <= QUEUE_BYTES,
-            "queued {queued} packets, {bytes} bytes"
-        );
     }
 
     // A packet for a connection that is gone is dropped, and says so. Other tests send to

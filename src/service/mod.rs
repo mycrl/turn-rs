@@ -19,11 +19,11 @@ pub enum Transport {
     Tcp,
 }
 
-impl ToString for Transport {
-    fn to_string(&self) -> String {
+impl std::fmt::Display for Transport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Transport::Udp => "UDP".to_string(),
-            Transport::Tcp => "TCP".to_string(),
+            Transport::Udp => formatter.write_str("UDP"),
+            Transport::Tcp => formatter.write_str("TCP"),
         }
     }
 }
@@ -44,6 +44,7 @@ pub enum AuthFailure {
     BadRequest,
     WrongRealm,
     StaleNonce,
+    InvalidNonce,
     UnknownUser,
     BadIntegrity,
     /// A username other than the one the 5-tuple authenticated with.
@@ -59,6 +60,7 @@ impl AuthFailure {
             Self::BadRequest => "bad-request",
             Self::WrongRealm => "wrong-realm",
             Self::StaleNonce => "stale-nonce",
+            Self::InvalidNonce => "invalid-nonce",
             Self::UnknownUser => "unknown-user",
             Self::BadIntegrity => "bad-integrity",
             Self::WrongCredentials => "wrong-credentials",

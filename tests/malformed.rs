@@ -52,6 +52,14 @@ fn unpadded_attribute_is_rejected() {
 }
 
 #[test]
+fn truncated_attribute_inside_aligned_message_is_rejected() {
+    // The body is 4-byte aligned, but USERNAME claims five bytes and only four remain.
+    let data = message(8, &[0x00, 0x06, 0x00, 0x05, b'x', 0, 0, 0]);
+
+    assert!(Decoder::default().decode(&data).is_err());
+}
+
+#[test]
 fn empty_channel_number_is_rejected() {
     let data = message(4, &[0x00, 0x0c, 0x00, 0x00]);
 

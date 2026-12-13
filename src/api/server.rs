@@ -44,38 +44,42 @@ impl TurnService for RpcServer {
         &self,
         request: Request<sdk::protos::Identifier>,
     ) -> Result<Response<TurnSession>, Status> {
+        let identifier = Identifier::try_from(request.into_inner())
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let session = self.service.get_session_manager().get_session(&identifier);
+
         if let Some(Session::Authenticated {
             username,
             allocated_port,
-            channel_relay_table,
-            port_relay_table,
+            permissions,
+            channels,
             expires,
             ..
-        }) = self
-            .service
-            .get_session_manager()
-            .get_session(
-                &Identifier::try_from(request.into_inner())
-                    .map_err(|e| Status::internal(e.to_string()))?,
-            )
-            .get_ref()
+        }) = session.get_ref()
         {
             Ok(Response::new(TurnSession {
                 username: username.to_string(),
                 allocated_port: allocated_port.map(|p| p as i32),
                 expires: *expires as i64,
-                permissions: port_relay_table
-                    .iter()
-                    .map(|(k, v)| BindAddress {
-                        key: *k as i32,
-                        value: Some(v.clone().into()),
+                permissions: permissions
+                    .keys()
+                    .flat_map(|address| {
+                        session
+                            .ports()
+                            .filter(move |(_, owner)| owner.external.ip() == *address)
+                            .map(|(port, owner)| BindAddress {
+                                key: port as i32,
+                                value: Some(owner.into()),
+                            })
                     })
                     .collect(),
-                channels: channel_relay_table
+                channels: channels
                     .iter()
-                    .map(|(k, v)| BindAddress {
-                        key: *k as i32,
-                        value: Some(v.clone().into()),
+                    .filter_map(|(channel, (peer, _))| {
+                        session.port_owner(peer.port()).map(|owner| BindAddress {
+                            key: *channel as i32,
+                            value: Some(owner.into()),
+                        })
                     })
                     .collect(),
             }))

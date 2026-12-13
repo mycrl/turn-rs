@@ -11,8 +11,7 @@ pub mod handler;
 mod control;
 pub use control::Control;
 
-// Only the hooks authentication uses it.
-#[cfg_attr(not(feature = "api"), allow(dead_code))]
+#[cfg(feature = "api")]
 mod lookup_guard;
 
 pub mod server;

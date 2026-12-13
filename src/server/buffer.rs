@@ -12,7 +12,7 @@ use crossbeam_queue::ArrayQueue;
 use tokio::time::interval;
 
 // The memory pool for reusing buffers.
-static MEMORY_POOL: LazyLock<MemoryPool> = LazyLock::new(|| MemoryPool::new());
+static MEMORY_POOL: LazyLock<MemoryPool> = LazyLock::new(MemoryPool::new);
 
 // The number of buffers that are currently acquired from the pool.
 static ACQUIRE_BUFFER_NUM: LazyLock<AtomicUsize> = LazyLock::new(|| AtomicUsize::new(0));
@@ -150,6 +150,12 @@ impl Buffer {
     /// Acquire a buffer from the pool with a specific capacity.
     pub fn with_capacity(capacity: usize) -> Self {
         MEMORY_POOL.get_buffer(Some(capacity))
+    }
+}
+
+impl Default for Buffer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

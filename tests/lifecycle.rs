@@ -778,7 +778,10 @@ async fn refused_requests_are_reported_by_reason() {
     client.nonce = nonce;
     assert_eq!(
         recording.take(),
-        (vec![AuthFailure::StaleNonce], vec![ErrorType::StaleNonce])
+        (
+            vec![AuthFailure::InvalidNonce],
+            vec![ErrorType::Unauthorized]
+        )
     );
 
     let mut nobody = Client::login_as(&service, identifier(9511), "nobody").await;

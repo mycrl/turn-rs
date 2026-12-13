@@ -5,7 +5,7 @@ use rand::seq::IteratorRandom;
 
 use super::{
     AuthFailure, InterfaceAddr, Service, ServiceHandler,
-    session::{BindError, Identifier, Relay, SessionManager},
+    session::{BindError, Identifier, NonceStatus, Relay, SessionManager},
 };
 
 use crate::codec::{
@@ -106,7 +106,7 @@ where
     #[inline(always)]
     //
     // Checks follow RFC 8489 §9.2.4; no session state is kept for a request that fails them.
-    async fn verify(&self) -> Result<(&str, Password), ErrorType> {
+    async fn verify(&self) -> Result<(&'a str, Password), ErrorType> {
         if self.payload.get::<MessageIntegrity>().is_none()
             && self.payload.get::<MessageIntegritySha256>().is_none()
         {
@@ -126,10 +126,6 @@ where
         }
 
         let manager = &self.state.manager;
-        if !manager.check_nonce(&self.state.id, nonce) {
-            return Err(self.fail(AuthFailure::StaleNonce, ErrorType::StaleNonce));
-        }
-
         // Our nonces carry the "Password algorithms" bit, so a client either names no algorithm
         // (MD5) or echoes our list and picks from it (RFC 8489 §9.2.4).
         let algorithm = match (
@@ -141,12 +137,15 @@ where
             _ => return Err(self.fail(AuthFailure::BadRequest, ErrorType::BadRequest)),
         };
 
-        let Some(password) = manager.password(&self.state.id, username, algorithm).await else {
+        let Some(credential) = manager
+            .credential(&self.state.id, username, algorithm, nonce)
+            .await
+        else {
             return Err(self.fail(AuthFailure::UnknownUser, ErrorType::Unauthorized));
         };
 
-        let password = if self.payload.verify(&password).is_ok() {
-            password
+        let password = if self.payload.verify(&credential.password).is_ok() {
+            credential.password
         } else if let Some(alternate) = manager
             .alternate_password(&self.state.id, username, algorithm)
             .await
@@ -157,9 +156,25 @@ where
             return Err(self.fail(AuthFailure::BadIntegrity, ErrorType::Unauthorized));
         };
 
-        manager
-            .authenticate(&self.state.id, username, password)
-            .map_err(|_| self.fail(AuthFailure::WrongCredentials, ErrorType::WrongCredentials))?;
+        match credential.nonce {
+            NonceStatus::Valid => {}
+            NonceStatus::Stale => {
+                manager.rotate_stale_nonce(&self.state.id);
+
+                return Err(self.fail(AuthFailure::StaleNonce, ErrorType::StaleNonce));
+            }
+            NonceStatus::Invalid => {
+                return Err(self.fail(AuthFailure::InvalidNonce, ErrorType::Unauthorized));
+            }
+        }
+
+        if !credential.cached {
+            manager
+                .authenticate(&self.state.id, username, password)
+                .map_err(|_| {
+                    self.fail(AuthFailure::WrongCredentials, ErrorType::WrongCredentials)
+                })?;
+        }
 
         Ok((username, password))
     }
@@ -243,15 +258,39 @@ where
 
                 match req.payload.method() {
                     BINDING_REQUEST => binding(req),
-                    ALLOCATE_REQUEST => allocate(req).await,
-                    CREATE_PERMISSION_REQUEST => create_permission(req).await,
-                    CHANNEL_BIND_REQUEST => channel_bind(req).await,
-                    REFRESH_REQUEST => refresh(req).await,
                     SEND_INDICATION => indication(req),
+                    ALLOCATE_REQUEST
+                    | CREATE_PERMISSION_REQUEST
+                    | CHANNEL_BIND_REQUEST
+                    | REFRESH_REQUEST => authenticated(req).await,
                     _ => None,
                 }
             }
         })
+    }
+}
+
+// Authenticated requests share the RFC 8489 authentication and unknown-attribute flow before
+// dispatching to their method handler.
+async fn authenticated<T>(req: Request<'_, '_, T, Message<'_>>) -> Option<RouteResult>
+where
+    T: ServiceHandler,
+{
+    let (username, password) = match req.verify().await {
+        Ok(it) => it,
+        Err(e) => return reject(req, e),
+    };
+
+    if !req.payload.unknown_attributes().is_empty() {
+        return reject_signed(req, ErrorType::UnknownAttribute, &password);
+    }
+
+    match req.payload.method() {
+        ALLOCATE_REQUEST => allocate(req, username, password).await,
+        CREATE_PERMISSION_REQUEST => create_permission(req, username, password).await,
+        CHANNEL_BIND_REQUEST => channel_bind(req, username, password).await,
+        REFRESH_REQUEST => refresh(req, username, password).await,
+        _ => None,
     }
 }
 
@@ -341,6 +380,17 @@ fn binding<T>(req: Request<'_, '_, T, Message<'_>>) -> Option<RouteResult>
 where
     T: ServiceHandler,
 {
+    let unknown = req.payload.unknown_attributes();
+    let unsupported = if req.payload.transaction_id().len() == 16 {
+        unknown.iter().copied().any(|kind| kind != 0x0003)
+    } else {
+        !unknown.is_empty()
+    };
+
+    if unsupported {
+        return reject(req, ErrorType::UnknownAttribute);
+    }
+
     {
         let mut message =
             MessageEncoder::extend(BINDING_RESPONSE, req.payload, req.response_buffer);
@@ -378,27 +428,22 @@ where
 /// server SHOULD NOT allocate ports in the range 0 - 1023 (the Well-
 /// Known Port range) to discourage clients from using TURN to run
 /// standard contexts.
-async fn allocate<T>(req: Request<'_, '_, T, Message<'_>>) -> Option<RouteResult>
+async fn allocate<T>(
+    req: Request<'_, '_, T, Message<'_>>,
+    username: &str,
+    password: Password,
+) -> Option<RouteResult>
 where
     T: ServiceHandler,
 {
+    let requested_family = req.payload.get::<RequestedAddressFamily>();
+
     // The relay is UDP whatever the client's connection is, so only the protocol number matters;
     // the three bytes after it are reserved and ignored on receipt.
     let protocol = match req.payload.get_for_type(AttributeType::RequestedTransport) {
         Some(&[protocol, _, _, _]) => protocol,
-        _ => return reject(req, ErrorType::BadRequest),
+        _ => return reject_signed(req, ErrorType::BadRequest, &password),
     };
-
-    let requested_family = req.payload.get::<RequestedAddressFamily>();
-
-    let (username, password) = match req.verify().await {
-        Ok(it) => it,
-        Err(e) => return reject(req, e),
-    };
-
-    if !req.payload.unknown_attributes().is_empty() {
-        return reject_signed(req, ErrorType::UnknownAttribute, &password);
-    }
 
     // Unsigned 401, as for any credentials the server does not accept.
     if req.state.handler.credentials_expired(username) {
@@ -557,19 +602,14 @@ where
 /// CreatePermission requests over UDP using the "stateless stack approach".
 /// Retransmitted CreatePermission requests will simply refresh the
 /// permissions.
-async fn create_permission<T>(req: Request<'_, '_, T, Message<'_>>) -> Option<RouteResult>
+async fn create_permission<T>(
+    req: Request<'_, '_, T, Message<'_>>,
+    username: &str,
+    password: Password,
+) -> Option<RouteResult>
 where
     T: ServiceHandler,
 {
-    let (username, password) = match req.verify().await {
-        Ok(it) => it,
-        Err(e) => return reject(req, e),
-    };
-
-    if !req.payload.unknown_attributes().is_empty() {
-        return reject_signed(req, ErrorType::UnknownAttribute, &password);
-    }
-
     let peers = req.payload.get_all::<XorPeerAddress>().collect::<Vec<_>>();
     if peers.is_empty() {
         return reject_signed(req, ErrorType::BadRequest, &password);
@@ -630,34 +670,29 @@ where
 /// different channel, eliminating the possibility that the
 /// transaction would initially fail but succeed on a
 /// retransmission.
-async fn channel_bind<T>(req: Request<'_, '_, T, Message<'_>>) -> Option<RouteResult>
+async fn channel_bind<T>(
+    req: Request<'_, '_, T, Message<'_>>,
+    username: &str,
+    password: Password,
+) -> Option<RouteResult>
 where
     T: ServiceHandler,
 {
     let Some(peer) = req.payload.get::<XorPeerAddress>() else {
-        return reject(req, ErrorType::BadRequest);
+        return reject_signed(req, ErrorType::BadRequest, &password);
     };
 
     if !req.verify_ip(&peer) {
-        return reject(req, ErrorType::Forbidden);
+        return reject_signed(req, ErrorType::Forbidden, &password);
     }
 
     let Some(number) = req.payload.get::<ChannelNumber>() else {
-        return reject(req, ErrorType::BadRequest);
+        return reject_signed(req, ErrorType::BadRequest, &password);
     };
 
     // RFC 5766 allows up to 0x7FFE and RFC 8656 up to 0x4FFF; accept the wider range for older clients.
     if !(0x4000..=0x7FFF).contains(&number) {
-        return reject(req, ErrorType::BadRequest);
-    }
-
-    let (username, password) = match req.verify().await {
-        Ok(it) => it,
-        Err(e) => return reject(req, e),
-    };
-
-    if !req.payload.unknown_attributes().is_empty() {
-        return reject_signed(req, ErrorType::UnknownAttribute, &password);
+        return reject_signed(req, ErrorType::BadRequest, &password);
     }
 
     if let Err(e) = req.state.manager.bind_channel(&req.state.id, peer, number) {
@@ -779,19 +814,14 @@ where
 /// will cause a 437 (Allocation Mismatch) response if the
 /// allocation has already been deleted, but the client will treat
 /// this as equivalent to a success response (see below).
-async fn refresh<T>(req: Request<'_, '_, T, Message<'_>>) -> Option<RouteResult>
+async fn refresh<T>(
+    req: Request<'_, '_, T, Message<'_>>,
+    username: &str,
+    password: Password,
+) -> Option<RouteResult>
 where
     T: ServiceHandler,
 {
-    let (username, password) = match req.verify().await {
-        Ok(it) => it,
-        Err(e) => return reject(req, e),
-    };
-
-    if !req.payload.unknown_attributes().is_empty() {
-        return reject_signed(req, ErrorType::UnknownAttribute, &password);
-    }
-
     let Some(lifetime) = req
         .state
         .manager

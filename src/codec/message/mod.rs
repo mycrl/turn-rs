@@ -490,7 +490,10 @@ impl<'a> Message<'a> {
             let sha256_hmac;
             let expected: &[u8] = if sha256 {
                 // A truncated MESSAGE-INTEGRITY-SHA256 keeps at least 16 bytes, in 4-byte steps.
-                if integrity.len() < 16 || integrity.len() > 32 || integrity.len() % 4 != 0 {
+                if integrity.len() < 16
+                    || integrity.len() > 32
+                    || !integrity.len().is_multiple_of(4)
+                {
                     return Err(Error::IntegrityFailed);
                 }
 
@@ -570,13 +573,17 @@ impl<'a> Message<'a> {
         };
 
         let mut find_integrity = false;
+        let mut fingerprint_range = None;
         let mut offset = 20;
 
         loop {
-            // if the buf length is not long enough to continue,
-            // jump out of the loop.
-            if len.saturating_sub(offset) < 4 {
+            let remaining = len.saturating_sub(offset);
+            if remaining == 0 {
                 break;
+            }
+
+            if remaining < 4 {
+                return Err(Error::InvalidInput);
             }
 
             let start = offset;
@@ -590,64 +597,53 @@ impl<'a> Message<'a> {
             // check if the attribute length has overflowed.
             offset += 4;
             if len.saturating_sub(offset) < size {
-                break;
+                return Err(Error::InvalidInput);
             }
 
             // body range.
             let range = offset..(offset + size);
 
-            // if there are padding bytes,
-            // skip padding size.
-            if size > 0 {
-                offset += size + alignment_32(size);
+            // Attributes include padding up to the next 32-bit boundary.
+            offset += size + alignment_32(size);
+            if offset > len {
+                return Err(Error::InvalidInput);
             }
 
-            // Integrity does not cover what follows it, so only these may come after it
-            // (RFC 8489 §14.5).
             let attrkind = AttributeType::try_from(key);
-            if find_integrity
-                && !matches!(
-                    attrkind,
-                    Ok(AttributeType::MessageIntegritySha256 | AttributeType::Fingerprint)
-                )
-            {
-                continue;
-            }
+            match attrkind {
+                Ok(AttributeType::Fingerprint) => {
+                    if size != 4 || start + 8 != len {
+                        return Err(Error::SummaryFailed);
+                    }
 
-            // EVEN-PORT and RESERVATION-TOKEN are known and ignored rather than refused: coturn's
-            // turnutils_uclient sends both, with an all-zero token when it got none.
-            let attrkind = match attrkind {
+                    fingerprint_range = Some((start, range.clone()));
+                    attributes.append(AttributeType::Fingerprint, range);
+                }
+                Ok(
+                    kind
+                    @ (AttributeType::MessageIntegrity | AttributeType::MessageIntegritySha256),
+                ) => {
+                    find_integrity = true;
+                    attributes.append(kind, range);
+                }
+                // Integrity does not cover what follows it, so other attributes after it are
+                // ignored (RFC 8489 §14.5). EVEN-PORT and RESERVATION-TOKEN also remain ignored:
+                // coturn's turnutils_uclient sends them after integrity.
+                _ if find_integrity => {}
+                // Unknown comprehension-required attributes are reported in the 420 response.
                 Ok(AttributeType::Unknown) | Err(_) => {
                     if key < 0x8000 {
                         attributes.append_unknown(key);
                     }
-
-                    continue;
                 }
-                Ok(kind) => kind,
-            };
-
-            // A FINGERPRINT that does not match means this is not a STUN message (RFC 8489 §7.3).
-            if attrkind == AttributeType::Fingerprint
-                && (size != 4
-                    || start + 8 != len
-                    || bytes[range.clone()] != fingerprint(&bytes[..start]).to_be_bytes())
-            {
-                return Err(Error::SummaryFailed);
+                Ok(kind) => attributes.append(kind, range),
             }
+        }
 
-            // check whether the current attribute is MessageIntegrity,
-            // if it is, mark this attribute has been found.
-            if matches!(
-                attrkind,
-                AttributeType::MessageIntegrity | AttributeType::MessageIntegritySha256
-            ) {
-                find_integrity = true;
-            }
-
-            // get attribute body
-            // insert attribute to attributes list.
-            attributes.append(attrkind, range);
+        if let Some((start, range)) = fingerprint_range
+            && bytes[range] != fingerprint(&bytes[..start]).to_be_bytes()
+        {
+            return Err(Error::SummaryFailed);
         }
 
         Ok(Self {

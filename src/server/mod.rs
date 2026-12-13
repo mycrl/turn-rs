@@ -3,6 +3,12 @@ pub mod provider;
 mod buffer;
 mod switch;
 
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench {
+    pub use super::{buffer::Buffer, switch::Switch};
+}
+
 use anyhow::Result;
 use tokio::{sync::watch, task::JoinSet};
 
