@@ -445,6 +445,16 @@ where
         _ => return reject_signed(req, ErrorType::BadRequest, &password),
     };
 
+    // A family other than IPv4 or IPv6 is unsupported (RFC 6156 §4.1.1), not an absent attribute.
+    if requested_family.is_none()
+        && req
+            .payload
+            .get_for_type(AttributeType::RequestedAddressFamily)
+            .is_some()
+    {
+        return reject_signed(req, ErrorType::AddressFamilyNotSupported, &password);
+    }
+
     // Unsigned 401, as for any credentials the server does not accept.
     if req.state.handler.credentials_expired(username) {
         req.state

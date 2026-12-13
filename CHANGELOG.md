@@ -2,6 +2,12 @@
 
 All notable changes to `turn-server`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- An Allocate whose REQUESTED-ADDRESS-FAMILY is neither IPv4 nor IPv6 is answered with 440. It used to be read as absent and given an IPv4 relay.
+
 ## [5.0.0-alpha.1] - 2026-12-13
 
 Brings the server in line with RFC 8489 (STUN) and RFC 8656 (TURN) and bounds the state an unauthenticated client can make it hold. Every behaviour that can cut off a client that works today is behind a setting that is off by default.
