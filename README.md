@@ -66,13 +66,16 @@ For detailed information, please read directly the documentation: [AGENTS.md](./
 
 #### RFC
 
--   [RFC 3489](https://datatracker.ietf.org/doc/html/rfc3489) - "classic" STUN
--   [RFC 5389](https://datatracker.ietf.org/doc/html/rfc5389) - base "new" STUN specs
+-   [RFC 3489](https://datatracker.ietf.org/doc/html/rfc3489) - "classic" STUN, Binding requests only
+-   [RFC 8489](https://datatracker.ietf.org/doc/html/rfc8489) - current STUN, including MESSAGE-INTEGRITY-SHA256 and password algorithm negotiation
+-   [RFC 5389](https://datatracker.ietf.org/doc/html/rfc5389) - base "new" STUN specs, obsoleted by RFC 8489
 -   [RFC 5769](https://datatracker.ietf.org/doc/html/rfc5769) - test vectors for STUN protocol testing
--   [RFC 5766](https://datatracker.ietf.org/doc/html/rfc5766) - base TURN specs
--   [RFC 6062](https://datatracker.ietf.org/doc/html/rfc6062) - TCP relaying TURN extension
+-   [RFC 8656](https://datatracker.ietf.org/doc/html/rfc8656) - current TURN: permissions per peer IP, channel and permission lifetimes, nonce and error handling
+-   [RFC 5766](https://datatracker.ietf.org/doc/html/rfc5766) - base TURN specs, obsoleted by RFC 8656
 -   [RFC 6156](https://datatracker.ietf.org/doc/html/rfc6156) - IPv6 extension for TURN
 -   [TURN REST API](http://tools.ietf.org/html/draft-uberti-behave-turn-rest-00)
+
+TCP relay allocations ([RFC 6062](https://datatracker.ietf.org/doc/html/rfc6062)) are not supported: relays are virtual and connect TURN clients of this server to each other. TURN clients may still reach the server over TCP or TLS.
 
 ## Usage
 

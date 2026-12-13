@@ -10,6 +10,54 @@ port-range = "49152..65535"
 max-threads = 12
 #
 #
+# Maximum live allocations one username may hold. The next
+# Allocate is answered with 486 (Allocation Quota Reached).
+# 0 means no limit.
+#
+max-allocations-per-user = 0
+#
+#
+# Maximum live allocations one client IP address may hold,
+# counted over all its connections. Clients behind one NAT
+# share an address, so keep it well above the number of users
+# expected behind a single one. 0 means no limit.
+#
+max-allocations-per-ip = 0
+#
+#
+# Answer an Allocate with a new transaction ID on a held allocation
+# with 437 (Allocation Mismatch), as RFC 8656 requires. Off, the
+# allocation is returned as it is, so a client restarting on the same
+# 5-tuple is not locked out until the old lifetime runs out. A
+# retransmission always gets the first response again.
+#
+strict-allocate-mismatch = false
+#
+#
+# Longest allocation lifetime granted, in seconds, from 600 to 3600.
+# A client asking for more gets this; asking for less than the 600 s
+# default still gets 600.
+#
+max-lifetime = 3600
+#
+#
+# Most UDP sources, per UDP interface, that have not authenticated yet,
+# 0 for no limit. Packets of new sources beyond it are dropped (counted in
+# the `dropped_packets` metric); authenticated sources are never refused.
+# A source without an allocation frees its slot after `idle-timeout`.
+#
+max-unauthenticated-udp-sources = 0
+#
+#
+# Seconds a draining server waits for running allocations to end before it
+# stops, 0 to stop at once. It drains on SIGTERM or SIGINT: new allocations
+# get 508 (Insufficient Capacity) while the running ones carry on. A second
+# signal stops it at once. The service manager's stop timeout (systemd
+# TimeoutStopSec, `docker stop --time`) must be at least this long.
+#
+drain-timeout = 0
+#
+#
 # turn server realm
 #
 # specify the domain where the server is located. for a single node,
@@ -43,8 +91,10 @@ external = "127.0.0.1:3478"
 # Idle timeout
 #
 # If no packet is received within the specified number of
-# seconds, the connection will be closed to prevent resources
-# from being occupied for a long time.
+# seconds, a connection without an allocation will be closed to
+# prevent resources from being occupied for a long time. A
+# connection holding an allocation is kept for as long as the
+# allocation lives (its LIFETIME), however quiet it is.
 #
 idle-timeout = 20
 #
@@ -108,7 +158,7 @@ mtu = 1500
 # This option specifies the prometheus server binding address used to expose
 # the metrics.
 #
-# listen = "127.0.0.1:9090"
+# listen = "127.0.0.1:9184"
 #
 #
 # ssl configuration
@@ -131,6 +181,24 @@ mtu = 1500
 # Maximum number of channels for the hooks server.
 #
 # max-channel-size = 1024
+#
+#
+# Seconds a username the hooks server refused with gRPC NOT_FOUND is not
+# asked about again, 0 to ask every time. No other status is remembered. The
+# refusal then holds for every client, so the backend must answer NOT_FOUND
+# about the user, not about the client's address. A user created in the
+# backend meanwhile is refused until this runs out.
+#
+# unknown-user-ttl = 0
+#
+#
+# Most password lookups one client IP may send to the hooks server per
+# second, 0 for no limit. Beyond it the request is refused as unknown.
+# Clients behind one NAT share an address; an IPv6 /64 counts as one. Only
+# 10000 addresses are tracked at a time, and while that many are active
+# within a second, further ones go unmetered.
+#
+# max-lookups-per-ip = 0
 #
 #
 # ssl configuration
@@ -159,6 +227,14 @@ stdout = true
 # file-directory = "/var/log/turn-server"
 #
 #
+# Seconds between the `stats` lines in the log: gauges as they are, counters
+# as their change since the previous line, under the names the prometheus
+# exporter uses. Needs no [prometheus] section. Logged at `info`, so `level`
+# above must be "info" or lower. 0 means no lines.
+#
+# stats-interval = 60
+#
+#
 [auth]
 #
 # Enable hooks authentication.
@@ -173,6 +249,13 @@ enable-hooks-auth = false
 # Hooks API to obtain the key.
 #
 # static-auth-secret = ""
+#
+#
+# Refuse Allocate when the timestamp in a TURN REST username
+# ("<unix time>:<user>") has passed or is not a number. Only Allocate
+# is checked, so calls already running are not cut off.
+#
+# static-auth-secret-expiry = false
 #
 #
 # static user password

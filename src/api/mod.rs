@@ -1,7 +1,7 @@
 mod hooks;
 mod server;
 
-pub use self::hooks::{HooksEvent, RpcHooksService};
+pub use self::hooks::{HooksEvent, Lookup, RpcHooksService};
 
 use std::time::{Duration, Instant};
 

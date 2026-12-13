@@ -3,9 +3,9 @@ pub mod methods;
 
 use super::{
     Attributes, Error,
-    crypto::{Password, fingerprint, hmac_sha1},
+    crypto::{Password, fingerprint, hmac_sha1, hmac_sha256},
     message::{
-        attributes::{Attribute, AttributeType, MessageIntegrity, MessageIntegritySha256},
+        attributes::{Attribute, AttributeType},
         methods::Method,
     },
 };
@@ -193,6 +193,17 @@ impl<'a> MessageEncoder<'a> {
     /// assert_eq!(&buf[..], &result);
     /// ```
     pub fn flush(&mut self, password: Option<&Password>) -> Result<(), Error> {
+        // The length field is 16 bits; refuse rather than write a truncated length.
+        let trailer = match password {
+            Some(Password::Md5(_)) => 24 + 8,
+            Some(Password::Sha256(_)) => 36 + 8,
+            None => 0,
+        };
+
+        if self.bytes.len() - 20 + trailer > u16::MAX as usize {
+            return Err(Error::InvalidInput);
+        }
+
         // write attribute list size.
         self.set_len(self.bytes.len() - 20);
 
@@ -249,27 +260,39 @@ impl<'a> MessageEncoder<'a> {
     /// ```
     fn verify(&mut self, password: &Password) -> Result<(), Error> {
         assert!(self.bytes.len() >= 20);
-        let len = self.bytes.len();
 
-        // compute new size,
-        // new size include the MessageIntegrity attribute size.
-        self.set_len(len + 4);
+        // An MD5 key signs with MESSAGE-INTEGRITY, a SHA-256 key with MESSAGE-INTEGRITY-SHA256.
+        let (kind, size) = match password {
+            Password::Md5(_) => (AttributeType::MessageIntegrity, 20),
+            Password::Sha256(_) => (AttributeType::MessageIntegritySha256, 32),
+        };
 
-        // write MessageIntegrity attribute.
+        // The length covers the integrity attribute while it is computed.
+        let body = self.bytes.len() - 20;
+        self.set_len(body + 4 + size);
+
         {
-            let hmac = hmac_sha1(password, &[self.bytes]);
-            self.bytes.put_u16(match password {
-                Password::Md5(_) => AttributeType::MessageIntegrity as u16,
-                Password::Sha256(_) => AttributeType::MessageIntegritySha256 as u16,
-            });
+            let sha1;
+            let sha256;
+            let hmac: &[u8] = match password {
+                Password::Md5(_) => {
+                    sha1 = hmac_sha1(password, &[self.bytes]);
+                    &sha1
+                }
+                Password::Sha256(_) => {
+                    sha256 = hmac_sha256(password, &[self.bytes]);
+                    &sha256
+                }
+            };
 
-            self.bytes.put_u16(20);
-            self.bytes.put(hmac.as_slice());
+            self.bytes.put_u16(kind as u16);
+            self.bytes.put_u16(size as u16);
+            self.bytes.put(hmac);
         }
 
         // compute new size,
         // new size include the Fingerprint attribute size.
-        self.set_len(len + 4 + 8);
+        self.set_len(body + 4 + size + 8);
 
         // CRC Fingerprint
         let fingerprint = fingerprint(self.bytes);
@@ -293,8 +316,6 @@ pub struct Message<'a> {
     bytes: &'a [u8],
     /// message transaction id, maybe 128 bit or 96 bit
     transaction_id: &'a [u8],
-    /// message payload size.
-    size: u16,
     // message attribute list.
     attributes: &'a Attributes,
 }
@@ -392,6 +413,11 @@ impl<'a> Message<'a> {
     ///
     /// assert_eq!(message.get_all::<UserName>().next(), None);
     /// ```
+    /// Comprehension-required attributes the server does not implement (RFC 8489 §15).
+    pub fn unknown_attributes(&self) -> &[u16] {
+        self.attributes.unknown()
+    }
+
     pub fn get_all<T: Attribute<'a>>(&self) -> impl Iterator<Item = T::Item> {
         self.attributes
             .get_all(&T::TYPE)
@@ -440,30 +466,49 @@ impl<'a> Message<'a> {
     /// assert!(result);
     /// ```
     pub fn verify(&self, password: &Password) -> Result<(), Error> {
-        if self.bytes.is_empty() || self.size < 20 {
-            return Err(Error::InvalidInput);
-        }
+        // MESSAGE-INTEGRITY-SHA256 wins when both are present (RFC 8489 §9.2.4).
+        let (range, sha256) = match self.attributes.get(&AttributeType::MessageIntegritySha256) {
+            Some(range) => (range, true),
+            None => (
+                self.attributes
+                    .get(&AttributeType::MessageIntegrity)
+                    .ok_or(Error::NotFoundIntegrity)?,
+                false,
+            ),
+        };
 
-        // unwrap MessageIntegrity attribute,
-        // an error occurs if not found.
-        let integrity = match password {
-            Password::Md5(_) => self.get::<MessageIntegrity>(),
-            Password::Sha256(_) => self.get::<MessageIntegritySha256>(),
-        }
-        .ok_or(Error::NotFoundIntegrity)?;
-
-        // create multiple submit.
-        let size_buf = (self.size + 4).to_be_bytes();
-        let body = [
-            &self.bytes[0..2],
-            &size_buf,
-            &self.bytes[4..self.size as usize],
-        ];
+        // The HMAC covers the message up to the integrity attribute, with the length field
+        // ending at that attribute.
+        let start = range.start - 4;
+        let size_buf = ((range.end - 20) as u16).to_be_bytes();
+        let body = [&self.bytes[0..2], &size_buf, &self.bytes[4..start]];
+        let integrity = &self.bytes[range];
 
         // digest the message buffer.
         {
-            // Compare local and original attribute.
-            if integrity != hmac_sha1(password, &body).as_slice() {
+            let sha1;
+            let sha256_hmac;
+            let expected: &[u8] = if sha256 {
+                // A truncated MESSAGE-INTEGRITY-SHA256 keeps at least 16 bytes, in 4-byte steps.
+                if integrity.len() < 16 || integrity.len() > 32 || integrity.len() % 4 != 0 {
+                    return Err(Error::IntegrityFailed);
+                }
+
+                sha256_hmac = hmac_sha256(password, &body);
+                &sha256_hmac[..integrity.len()]
+            } else {
+                sha1 = hmac_sha1(password, &body);
+                &sha1
+            };
+
+            // Compare local and original attribute in constant time.
+            if integrity.len() != expected.len()
+                || integrity
+                    .iter()
+                    .zip(expected.iter())
+                    .fold(0, |acc, (a, b)| acc | (a ^ b))
+                    != 0
+            {
                 return Err(Error::IntegrityFailed);
             }
         }
@@ -508,12 +553,13 @@ impl<'a> Message<'a> {
         // First check whether the message length is valid. Here, the length needs
         // to add the 20 bytes of the header, because the length field here does
         // not include the header length.
-        {
-            let size = u16::from_be_bytes(bytes[2..4].try_into()?) as usize + 20;
-            if len < size {
-                return Err(Error::InvalidInput);
-            }
+        let body = u16::from_be_bytes(bytes[2..4].try_into()?) as usize;
+        if len < body + 20 || !body.is_multiple_of(4) {
+            return Err(Error::InvalidInput);
         }
+
+        // Attributes end at the declared length; bytes after it are not part of the message.
+        let len = body + 20;
 
         // Check whether the magic number is the same.
         let transaction_id = if bytes[4..8] != MAGIC_COOKIE.to_be_bytes() {
@@ -524,31 +570,26 @@ impl<'a> Message<'a> {
         };
 
         let mut find_integrity = false;
-        let mut content_len = 0;
         let mut offset = 20;
 
         loop {
             // if the buf length is not long enough to continue,
             // jump out of the loop.
-            if len - offset < 4 {
+            if len.saturating_sub(offset) < 4 {
                 break;
             }
 
+            let start = offset;
+
             // get attribute type
             let key = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
-
-            // whether the MessageIntegrity attribute has been found,
-            // if found, record the current offset position.
-            if !find_integrity {
-                content_len = offset as u16;
-            }
 
             // get attribute size
             let size = u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
 
             // check if the attribute length has overflowed.
             offset += 4;
-            if len - offset < size {
+            if len.saturating_sub(offset) < size {
                 break;
             }
 
@@ -561,18 +602,48 @@ impl<'a> Message<'a> {
                 offset += size + alignment_32(size);
             }
 
-            // skip the attributes that are not supported.
-            let attrkind = if let Ok(kind) = AttributeType::try_from(key) {
-                // check whether the current attribute is MessageIntegrity,
-                // if it is, mark this attribute has been found.
-                if kind == AttributeType::MessageIntegrity {
-                    find_integrity = true;
-                }
-
-                kind
-            } else {
+            // Integrity does not cover what follows it, so only these may come after it
+            // (RFC 8489 §14.5).
+            let attrkind = AttributeType::try_from(key);
+            if find_integrity
+                && !matches!(
+                    attrkind,
+                    Ok(AttributeType::MessageIntegritySha256 | AttributeType::Fingerprint)
+                )
+            {
                 continue;
+            }
+
+            // EVEN-PORT and RESERVATION-TOKEN are known and ignored rather than refused: coturn's
+            // turnutils_uclient sends both, with an all-zero token when it got none.
+            let attrkind = match attrkind {
+                Ok(AttributeType::Unknown) | Err(_) => {
+                    if key < 0x8000 {
+                        attributes.append_unknown(key);
+                    }
+
+                    continue;
+                }
+                Ok(kind) => kind,
             };
+
+            // A FINGERPRINT that does not match means this is not a STUN message (RFC 8489 §7.3).
+            if attrkind == AttributeType::Fingerprint
+                && (size != 4
+                    || start + 8 != len
+                    || bytes[range.clone()] != fingerprint(&bytes[..start]).to_be_bytes())
+            {
+                return Err(Error::SummaryFailed);
+            }
+
+            // check whether the current attribute is MessageIntegrity,
+            // if it is, mark this attribute has been found.
+            if matches!(
+                attrkind,
+                AttributeType::MessageIntegrity | AttributeType::MessageIntegritySha256
+            ) {
+                find_integrity = true;
+            }
 
             // get attribute body
             // insert attribute to attributes list.
@@ -580,7 +651,6 @@ impl<'a> Message<'a> {
         }
 
         Ok(Self {
-            size: content_len,
             transaction_id,
             attributes,
             method,
@@ -603,7 +673,7 @@ impl<'a> Message<'a> {
     /// assert_eq!(size, 20);
     /// ```
     pub fn message_size(buffer: &[u8]) -> Result<usize, Error> {
-        if buffer[0] >> 6 != 0 || buffer.len() < 4 {
+        if buffer.len() < 4 || buffer[0] >> 6 != 0 {
             return Err(Error::InvalidInput);
         }
 

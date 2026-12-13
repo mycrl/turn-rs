@@ -91,6 +91,7 @@ pub enum AttributeType {
     UserName = 0x0006,
     MessageIntegrity = 0x0008,
     ErrorCode = 0x0009,
+    UnknownAttributes = 0x000A,
     ChannelNumber = 0x000C,
     Lifetime = 0x000D,
     XorPeerAddress = 0x0012,
@@ -481,9 +482,11 @@ impl<'a> Attribute<'a> for PasswordAlgorithm {
             _ => return Err(Error::InvalidInput),
         };
 
-        // Ignore attribute value, as it does not exist currently
-        let size = bytes.get_u16();
-        bytes.advance(super::alignment_32(size as usize));
+        // Ignore the parameters, as no algorithm defines any yet.
+        let size = bytes.get_u16() as usize;
+        if bytes.len() < size + super::alignment_32(size) {
+            return Err(Error::InvalidInput);
+        }
 
         Ok(ty)
     }
@@ -530,9 +533,14 @@ impl<'a> Attribute<'a> for PasswordAlgorithms {
                 _ => break,
             };
 
-            // Ignore attribute value, as it does not exist currently
-            let size = bytes.get_u16();
-            bytes.advance(super::alignment_32(size as usize));
+            // Ignore the parameters, as no algorithm defines any yet.
+            let size = bytes.get_u16() as usize;
+            let skip = size + super::alignment_32(size);
+            if bytes.len() < skip {
+                break;
+            }
+
+            bytes.advance(skip);
 
             algorithms.push(ty);
         }
@@ -960,6 +968,31 @@ impl<'a> Attribute<'a> for Fingerprint {
 /// 16-bit unsigned integer followed by a two-octet RFFU (Reserved For
 /// Future Use) field, which MUST be set to 0 on transmission and MUST be
 /// ignored on reception.
+/// The UNKNOWN-ATTRIBUTES attribute lists the comprehension-required attributes a 420 error
+/// response refuses (RFC 8489 §14.9).
+#[derive(Debug, Clone, Copy)]
+pub struct UnknownAttributes;
+
+impl<'a> Attribute<'a> for UnknownAttributes {
+    type Error = Error;
+    type Item = Vec<u16>;
+
+    const TYPE: AttributeType = AttributeType::UnknownAttributes;
+
+    fn serialize<B: BufMut>(value: Self::Item, bytes: &mut B, _: &'a [u8]) {
+        for it in value {
+            bytes.put_u16(it);
+        }
+    }
+
+    fn deserialize(bytes: &'a [u8], _: &'a [u8]) -> Result<Self::Item, Self::Error> {
+        Ok(bytes
+            .chunks_exact(2)
+            .map(|it| u16::from_be_bytes([it[0], it[1]]))
+            .collect())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelNumber;
 
@@ -969,12 +1002,16 @@ impl<'a> Attribute<'a> for ChannelNumber {
 
     const TYPE: AttributeType = AttributeType::ChannelNumber;
 
+    // The number is followed by a 16-bit RFFU field (RFC 8656 §18.1).
     fn serialize<B: BufMut>(value: Self::Item, bytes: &mut B, _: &'a [u8]) {
-        bytes.put_u16(value)
+        bytes.put_u16(value);
+        bytes.put_u16(0);
     }
 
     fn deserialize(bytes: &'a [u8], _: &'a [u8]) -> Result<Self::Item, Self::Error> {
-        Ok(u16::from_be_bytes(bytes[..2].try_into()?))
+        let number = bytes.get(..2).ok_or(Error::InvalidInput)?;
+
+        Ok(u16::from_be_bytes(number.try_into()?))
     }
 }
 
@@ -1140,8 +1177,10 @@ impl<'a> Attribute<'a> for RequestedAddressFamily {
 
     const TYPE: AttributeType = AttributeType::RequestedAddressFamily;
 
+    // The family is followed by 24 RFFU bits (RFC 8656 §18.8, §18.11).
     fn serialize<B: BufMut>(value: Self::Item, bytes: &mut B, _: &'a [u8]) {
-        bytes.put_u8(value as u8)
+        bytes.put_u8(value as u8);
+        bytes.put_slice(&[0; 3]);
     }
 
     fn deserialize(bytes: &'a [u8], _: &'a [u8]) -> Result<Self::Item, Self::Error> {
@@ -1167,8 +1206,10 @@ impl<'a> Attribute<'a> for AdditionalAddressFamily {
 
     const TYPE: AttributeType = AttributeType::AdditionalAddressFamily;
 
+    // The family is followed by 24 RFFU bits (RFC 8656 §18.8, §18.11).
     fn serialize<B: BufMut>(value: Self::Item, bytes: &mut B, _: &'a [u8]) {
-        bytes.put_u8(value as u8)
+        bytes.put_u8(value as u8);
+        bytes.put_slice(&[0; 3]);
     }
 
     fn deserialize(bytes: &'a [u8], _: &'a [u8]) -> Result<Self::Item, Self::Error> {

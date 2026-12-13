@@ -6,6 +6,9 @@ After=network.target
 Type=simple
 Restart=always
 ExecStart=/usr/local/bin/turn-server --config=/etc/turn-server/config.toml
+# `systemctl reload` loads the TLS certificates again.
+ExecReload=/bin/kill -HUP $MAINPID
+# With server.drain-timeout set, TimeoutStopSec must be at least as long.
 
 [Install]
 WantedBy=multi-user.target

@@ -1,0 +1,38 @@
+[package]
+name = "turn-server-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+pollster = "0.4"
+turn-server = { path = "..", default-features = false, features = ["udp", "tcp"] }
+
+# Keeps the fuzz crate out of the main workspace: it needs nightly.
+[workspace]
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "route"
+path = "fuzz_targets/route.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tcp_frames"
+path = "fuzz_targets/tcp_frames.rs"
+test = false
+doc = false
+bench = false

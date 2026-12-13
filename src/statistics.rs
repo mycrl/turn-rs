@@ -154,22 +154,30 @@ impl Statistics {
     /// statistics.register(identifier.clone());
     /// assert_eq!(statistics.get(&identifier).is_some(), true);
     /// ```
+    #[cfg_attr(not(feature = "prometheus"), allow(unused_variables))]
     pub fn register(&self, identifier: Identifier) {
-        #[cfg(feature = "prometheus")]
-        {
-            crate::prometheus::METRICS.allocated.inc();
-        }
+        let is_new = self
+            .0
+            .write()
+            .insert(
+                identifier,
+                Counts {
+                    received_bytes: Count::default(),
+                    send_bytes: Count::default(),
+                    received_pkts: Count::default(),
+                    send_pkts: Count::default(),
+                    error_pkts: Count::default(),
+                },
+            )
+            .is_none();
 
-        self.0.write().insert(
-            identifier,
-            Counts {
-                received_bytes: Count::default(),
-                send_bytes: Count::default(),
-                received_pkts: Count::default(),
-                send_pkts: Count::default(),
-                error_pkts: Count::default(),
-            },
-        );
+        // Counted by what the table holds, so a repeated register or an unregister of a session
+        // that never allocated cannot skew the gauges.
+        #[cfg(feature = "prometheus")]
+        if is_new {
+            crate::prometheus::METRICS.allocated.inc();
+            crate::prometheus::METRICS.allocations(&identifier).inc();
+        }
     }
 
     /// Remove an address from the watch list
@@ -196,13 +204,15 @@ impl Statistics {
     /// statistics.unregister(&identifier);
     /// assert_eq!(statistics.get(&identifier).is_some(), false);
     /// ```
+    #[cfg_attr(not(feature = "prometheus"), allow(unused_variables))]
     pub fn unregister(&self, identifier: &Identifier) {
-        #[cfg(feature = "prometheus")]
-        {
-            crate::prometheus::METRICS.allocated.dec();
-        }
+        let was_registered = self.0.write().remove(identifier).is_some();
 
-        self.0.write().remove(identifier);
+        #[cfg(feature = "prometheus")]
+        if was_registered {
+            crate::prometheus::METRICS.allocated.dec();
+            crate::prometheus::METRICS.allocations(identifier).dec();
+        }
     }
 
     /// Obtain a list of statistics from statistics
@@ -269,5 +279,75 @@ impl StatisticsReporter {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "prometheus"))]
+mod tests {
+    use super::*;
+
+    use crate::prometheus::METRICS;
+
+    fn id(interface: &str, source: u16) -> Identifier {
+        Identifier {
+            source: ([127, 0, 0, 1], source).into(),
+            interface: interface.parse().unwrap(),
+            external: interface.parse().unwrap(),
+            transport: Transport::Tcp,
+        }
+    }
+
+    // The gauge follows what the table holds: a second register of the same 5-tuple adds
+    // nothing, and unregistering one that never allocated takes nothing away. The interface is
+    // unique to this test, so parallel tests cannot move its series.
+    #[test]
+    fn allocations_gauge_follows_the_table() {
+        let statistics = Statistics::default();
+        let a = id("127.0.0.1:34001", 1);
+        let b = id("127.0.0.1:34001", 2);
+        let gauge = METRICS.allocations(&a);
+
+        assert_eq!(gauge.get(), 0);
+
+        statistics.unregister(&a);
+        assert_eq!(gauge.get(), 0, "never registered");
+
+        statistics.register(a);
+        statistics.register(a);
+        statistics.register(b);
+        assert_eq!(gauge.get(), 2);
+
+        statistics.unregister(&a);
+        statistics.unregister(&a);
+        assert_eq!(gauge.get(), 1);
+
+        statistics.unregister(&b);
+        assert_eq!(gauge.get(), 0);
+    }
+
+    #[test]
+    fn allocations_are_split_by_transport_and_interface() {
+        let statistics = Statistics::default();
+        let tcp = id("127.0.0.1:34002", 1);
+        let udp = Identifier {
+            transport: Transport::Udp,
+            ..tcp
+        };
+        let other = id("127.0.0.1:34003", 1);
+
+        statistics.register(tcp);
+        statistics.register(udp);
+        statistics.register(other);
+
+        for it in [&tcp, &udp, &other] {
+            assert_eq!(METRICS.allocations(it).get(), 1);
+        }
+
+        statistics.unregister(&udp);
+        assert_eq!(METRICS.allocations(&tcp).get(), 1);
+        assert_eq!(METRICS.allocations(&udp).get(), 0);
+
+        statistics.unregister(&tcp);
+        statistics.unregister(&other);
     }
 }

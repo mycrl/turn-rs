@@ -3,7 +3,10 @@ pub mod session;
 
 use std::{net::SocketAddr, sync::Arc};
 
-use crate::codec::{crypto::Password, message::attributes::PasswordAlgorithm};
+use crate::codec::{
+    crypto::Password,
+    message::attributes::{PasswordAlgorithm, error::ErrorType},
+};
 
 use self::{
     routing::Router,
@@ -32,6 +35,38 @@ pub struct InterfaceAddr {
     pub transport: Transport,
 }
 
+/// Why a request failed authentication, reported by `ServiceHandler::on_auth_failure`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthFailure {
+    /// No MESSAGE-INTEGRITY: the challenge every client's first request gets.
+    NoIntegrity,
+    /// USERNAME, REALM or NONCE missing, or a password algorithm the server did not offer.
+    BadRequest,
+    WrongRealm,
+    StaleNonce,
+    UnknownUser,
+    BadIntegrity,
+    /// A username other than the one the 5-tuple authenticated with.
+    WrongCredentials,
+    /// A REST username past its expiry, refused only on Allocate.
+    ExpiredCredentials,
+}
+
+impl AuthFailure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoIntegrity => "no-integrity",
+            Self::BadRequest => "bad-request",
+            Self::WrongRealm => "wrong-realm",
+            Self::StaleNonce => "stale-nonce",
+            Self::UnknownUser => "unknown-user",
+            Self::BadIntegrity => "bad-integrity",
+            Self::WrongCredentials => "wrong-credentials",
+            Self::ExpiredCredentials => "expired-credentials",
+        }
+    }
+}
+
 pub trait ServiceHandler: Send + Sync + 'static {
     fn get_password(
         &self,
@@ -39,6 +74,62 @@ pub trait ServiceHandler: Send + Sync + 'static {
         username: &str,
         algorithm: PasswordAlgorithm,
     ) -> impl Future<Output = Option<Password>> + Send;
+
+    /// Most live allocations one username may hold; 0 means no limit.
+    fn max_allocations_per_user(&self) -> usize {
+        0
+    }
+
+    /// Most live allocations one client IP address may hold; 0 means no limit.
+    fn max_allocations_per_ip(&self) -> usize {
+        0
+    }
+
+    /// The password of `username` as RFC 8265 (OpaqueString) processing gives it, for a request
+    /// whose integrity did not verify with `get_password`; `None` when it would be the same.
+    ///
+    /// Clients differ here: browsers hash the raw bytes of a password, strict ones the processed
+    /// form, so a non-ASCII password has two keys.
+    #[allow(unused_variables)]
+    fn alternate_password(
+        &self,
+        id: &Identifier,
+        username: &str,
+        algorithm: PasswordAlgorithm,
+    ) -> impl Future<Output = Option<Password>> + Send {
+        async { None }
+    }
+
+    /// A request failed authentication; the error response follows.
+    #[allow(unused_variables)]
+    fn on_auth_failure(&self, failure: AuthFailure) {}
+
+    /// An error response is about to be sent.
+    #[allow(unused_variables)]
+    fn on_error_response(&self, error: ErrorType) {}
+
+    /// Whether the server is draining: a new allocation is refused, the running ones go on.
+    fn draining(&self) -> bool {
+        false
+    }
+
+    /// Longest allocation lifetime granted, in seconds.
+    fn max_lifetime(&self) -> u32 {
+        session::MAX_SESSION_LIFETIME as u32
+    }
+
+    /// Whether an Allocate with a new transaction ID on a held allocation gets 437 (RFC 8656
+    /// §7.2) instead of the allocation as it is.
+    fn strict_allocate_mismatch(&self) -> bool {
+        false
+    }
+
+    /// Whether `username` may no longer allocate. Only Allocate checks it, so running calls
+    /// keep their allocation.
+    #[allow(unused_variables)]
+    fn credentials_expired(&self, username: &str) -> bool {
+        false
+    }
 
     /// allocate request
     ///

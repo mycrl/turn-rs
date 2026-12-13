@@ -84,11 +84,11 @@ impl<'a> DecodeResult<'a> {
 
 /// A cache of the list of attributes, this is for internal use only.
 #[derive(Debug, Clone)]
-pub struct Attributes(Vec<(AttributeType, Range<usize>)>);
+pub struct Attributes(Vec<(AttributeType, Range<usize>)>, Vec<u16>);
 
 impl Default for Attributes {
     fn default() -> Self {
-        Self(Vec::with_capacity(20))
+        Self(Vec::with_capacity(20), Vec::new())
     }
 }
 
@@ -96,6 +96,16 @@ impl Attributes {
     /// Adds an attribute to the list.
     pub fn append(&mut self, kind: AttributeType, range: Range<usize>) {
         self.0.push((kind, range));
+    }
+
+    /// Records a comprehension-required attribute the server does not implement.
+    pub fn append_unknown(&mut self, kind: u16) {
+        self.1.push(kind);
+    }
+
+    /// Comprehension-required attributes the server does not implement.
+    pub fn unknown(&self) -> &[u16] {
+        &self.1
     }
 
     /// Gets an attribute from the list.
@@ -127,6 +137,8 @@ impl Attributes {
         if !self.0.is_empty() {
             self.0.clear();
         }
+
+        self.1.clear();
     }
 }
 
@@ -159,7 +171,9 @@ impl Decoder {
     /// }
     /// ```
     pub fn decode<'a>(&'a mut self, bytes: &'a [u8]) -> Result<DecodeResult<'a>, Error> {
-        assert!(bytes.len() >= 4);
+        if bytes.len() < 4 {
+            return Err(Error::InvalidInput);
+        }
 
         let flag = bytes[0] >> 6;
         if flag > 3 {
@@ -196,7 +210,11 @@ impl Decoder {
     /// assert_eq!(size, 96);
     /// ```
     pub fn message_size(bytes: &[u8], is_tcp: bool) -> Result<usize, Error> {
-        let flag = bytes[0] >> 6;
+        let Some(first) = bytes.first() else {
+            return Err(Error::InvalidInput);
+        };
+
+        let flag = first >> 6;
         if flag > 3 {
             return Err(Error::InvalidInput);
         }

@@ -1,10 +1,13 @@
 use std::{collections::HashMap, fs::read_to_string, net::SocketAddr, str::FromStr};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
-use crate::service::{InterfaceAddr, Transport, session::ports::PortRange};
+use crate::service::{
+    InterfaceAddr, Transport,
+    session::{DEFAULT_SESSION_LIFETIME, MAX_SESSION_LIFETIME, ports::PortRange},
+};
 
 /// SSL configuration
 ///
@@ -26,7 +29,11 @@ pub struct Ssl {
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
-#[serde(tag = "transport", rename_all = "kebab-case")]
+#[serde(
+    tag = "transport",
+    rename_all = "kebab-case",
+    rename_all_fields = "kebab-case"
+)]
 pub enum Interface {
     Tcp {
         listen: SocketAddr,
@@ -42,10 +49,11 @@ pub enum Interface {
         ///
         /// Idle timeout
         ///
-        /// If no packet is received within the specified number of seconds, the
-        /// connection will be closed to prevent resources from being occupied
-        /// for a long time.
-        #[serde(default = "Interface::idle_timeout")]
+        /// If no packet is received within the specified number of seconds, a
+        /// connection without an allocation will be closed to prevent resources
+        /// from being occupied for a long time. A connection holding an
+        /// allocation lives as long as the allocation does.
+        #[serde(default = "Interface::idle_timeout", alias = "idle_timeout")]
         idle_timeout: u32,
         ///
         /// SSL configuration
@@ -71,10 +79,11 @@ pub enum Interface {
         ///
         /// Idle timeout
         ///
-        /// If no packet is received within the specified number of seconds, the
-        /// connection will be closed to prevent resources from being occupied
-        /// for a long time.
-        #[serde(default = "Interface::idle_timeout")]
+        /// If no packet is received within the specified number of seconds, a
+        /// connection without an allocation will be closed to prevent resources
+        /// from being occupied for a long time. A connection holding an
+        /// allocation lives as long as the allocation does.
+        #[serde(default = "Interface::idle_timeout", alias = "idle_timeout")]
         idle_timeout: u32,
         /// !Deprecated
         ///
@@ -127,6 +136,64 @@ pub struct Server {
     ///
     #[serde(default)]
     pub interfaces: Vec<Interface>,
+    ///
+    /// Maximum live allocations one username may hold, 0 for no limit.
+    ///
+    /// A further Allocate is answered with 486 (Allocation Quota Reached).
+    ///
+    #[serde(default)]
+    pub max_allocations_per_user: usize,
+    ///
+    /// Maximum live allocations one client IP address may hold, 0 for no
+    /// limit.
+    ///
+    /// Clients behind one NAT share an address, so keep it well above the
+    /// number of users expected behind a single one.
+    ///
+    #[serde(default)]
+    pub max_allocations_per_ip: usize,
+    ///
+    /// Answer an Allocate with a new transaction ID on a held allocation
+    /// with 437 (Allocation Mismatch), as RFC 8656 requires.
+    ///
+    /// Off by default: the allocation is then returned as it is, so a
+    /// client restarting on the same 5-tuple is not locked out until the old
+    /// allocation's lifetime runs out. A retransmission always gets the first
+    /// response again.
+    ///
+    #[serde(default)]
+    pub strict_allocate_mismatch: bool,
+    ///
+    /// Longest allocation lifetime granted, in seconds, from 600 to 3600.
+    ///
+    /// A client asking for more gets this; a client asking for less than the
+    /// 600 s default still gets 600.
+    ///
+    #[serde(default = "Server::max_lifetime")]
+    pub max_lifetime: u32,
+    ///
+    /// Most UDP sources, per UDP interface, that have not authenticated yet,
+    /// 0 for no limit.
+    ///
+    /// A source costs a task, a queue and a table entry from its first packet
+    /// until it authenticates or idles out, so forged sources can exhaust
+    /// memory. Packets of new sources beyond the limit are dropped; sources
+    /// already authenticated are never refused. Without an allocation a source
+    /// frees its slot after the interface's `idle-timeout`.
+    ///
+    #[serde(default)]
+    pub max_unauthenticated_udp_sources: usize,
+    ///
+    /// Seconds a draining server waits for running allocations to end before
+    /// it stops, 0 to stop at once.
+    ///
+    /// The server drains on SIGTERM or SIGINT: new allocations get 508
+    /// (Insufficient Capacity) while the running ones carry on. A second
+    /// signal stops it at once. The service manager's stop timeout must be at
+    /// least this long.
+    ///
+    #[serde(default)]
+    pub drain_timeout: u32,
 }
 
 impl Server {
@@ -165,6 +232,10 @@ impl Server {
     fn max_threads() -> usize {
         num_cpus::get()
     }
+
+    fn max_lifetime() -> u32 {
+        MAX_SESSION_LIFETIME as u32
+    }
 }
 
 impl Default for Server {
@@ -174,6 +245,12 @@ impl Default for Server {
             interfaces: Default::default(),
             port_range: Self::port_range(),
             max_threads: Self::max_threads(),
+            max_allocations_per_user: 0,
+            max_allocations_per_ip: 0,
+            strict_allocate_mismatch: false,
+            max_lifetime: Self::max_lifetime(),
+            max_unauthenticated_udp_sources: 0,
+            drain_timeout: 0,
         }
     }
 }
@@ -188,6 +265,29 @@ pub struct Hooks {
     pub ssl: Option<Ssl>,
     #[serde(default = "Hooks::timeout")]
     pub timeout: u32,
+    ///
+    /// Seconds a username the hook service refused is not asked about again,
+    /// 0 to ask every time.
+    ///
+    /// Only gRPC `NOT_FOUND` counts, as the SDK server answers for an unknown
+    /// user; no other status is remembered. The refusal then holds for every
+    /// client, so the backend must answer `NOT_FOUND` about the user, not about
+    /// the client's address. A user created in the backend meanwhile is
+    /// refused until this runs out.
+    ///
+    #[serde(default)]
+    pub unknown_user_ttl: u32,
+    ///
+    /// Most password lookups one client IP address may send to the hook
+    /// service per second, 0 for no limit.
+    ///
+    /// Beyond it the request is refused as unknown. Clients behind one NAT
+    /// share an address, so keep it well above what they need. An IPv6 /64
+    /// counts as one address. Only 10000 addresses are tracked at a time; while
+    /// that many are active within a second, further ones go unmetered.
+    ///
+    #[serde(default)]
+    pub max_lookups_per_ip: u32,
 }
 
 impl Hooks {
@@ -341,6 +441,15 @@ pub struct Log {
     ///
     #[serde(default)]
     pub file_directory: Option<String>,
+    ///
+    /// Seconds between the `stats` lines in the log, 0 for none.
+    ///
+    /// A line holds the gauges and the change of the counters since the previous line, under the
+    /// names the prometheus exporter uses, so the figures can be read from the log without a
+    /// `[prometheus]` section.
+    ///
+    #[serde(default)]
+    pub stats_interval: u32,
 }
 
 impl Log {
@@ -372,6 +481,13 @@ pub struct Auth {
     /// Hooks API to obtain the key.
     ///
     pub static_auth_secret: Option<String>,
+    ///
+    /// Refuse Allocate when the timestamp in a TURN REST username has passed.
+    ///
+    /// Only Allocate is checked, so calls already running are not cut off.
+    ///
+    #[serde(default)]
+    pub static_auth_secret_expiry: bool,
     #[serde(default)]
     pub enable_hooks_auth: bool,
 }
@@ -418,8 +534,20 @@ impl Config {
     /// default configuration is used.
     ///
     pub fn load() -> Result<Self> {
-        Ok(toml::from_str::<Self>(&read_to_string(
-            &Cli::parse().config,
-        )?)?)
+        let config = toml::from_str::<Self>(&read_to_string(&Cli::parse().config)?)?;
+        config.validate()?;
+
+        Ok(config)
+    }
+
+    /// Reject values the server cannot honour.
+    pub fn validate(&self) -> Result<()> {
+        let max_lifetime = self.server.max_lifetime;
+        if !(DEFAULT_SESSION_LIFETIME as u32..=MAX_SESSION_LIFETIME as u32).contains(&max_lifetime)
+        {
+            bail!("server.max-lifetime must be from 600 to 3600, got {max_lifetime}");
+        }
+
+        Ok(())
     }
 }
