@@ -11,6 +11,7 @@ All notable changes to `turn-server`. The format follows [Keep a Changelog](http
 ### Changed
 
 - BREAKING: both variants of the public `Session` enum gained a `previous_nonce` field; code that builds them or matches them without `..` has to add it.
+- `crc32fast` 1.5.0 → 1.5.6. On x86_64, 1.5.0 computed the CRC of any input under 128 bytes, which is nearly every STUN message, with a lookup table, so the FINGERPRINT check took about 50–100 ns; 1.5.6 uses PCLMULQDQ there, about 5–13 ns.
 
 ### Fixed
 
