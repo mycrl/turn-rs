@@ -4,9 +4,14 @@ All notable changes to `turn-server`. The format follows [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Changed
+
+- BREAKING: both variants of the public `Session` enum gained a `previous_nonce` field; code that builds them or matches them without `..` has to add it.
+
 ### Fixed
 
 - An Allocate whose REQUESTED-ADDRESS-FAMILY is neither IPv4 nor IPv6 is answered with 440. It used to be read as absent and given an IPv4 relay.
+- A request that carries the nonce the last rotation replaced is answered with 438 and the current nonce, not 401 as in 5.0.0-alpha.1. libwebrtc sends CreatePermission and ChannelBind with one nonce and failed the call on the 401, about an hour in. Such a request now counts as `stale-nonce` in `auth_failures` and as 438 in `error_responses`, not as `invalid-nonce` and 401. Only the last replaced nonce is remembered, and a session the server removed meanwhile starts over without it; its allocation is gone by then anyway.
 
 ## [5.0.0-alpha.1] - 2026-12-13
 

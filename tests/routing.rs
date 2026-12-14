@@ -327,6 +327,38 @@ async fn stale_nonce_gets_438_with_a_fresh_nonce() {
     assert_eq!(message.get::<Realm>(), Some(REALM));
     assert_ne!(fresh, old);
 
+    // A request sent with the old nonce can arrive after the first one rotated it; Chromium does
+    // that with CreatePermission and ChannelBind, and a 401 there fails the whole call.
+    let request = signed_as(
+        &service,
+        &id,
+        "user",
+        "user",
+        Some(&old),
+        REFRESH_REQUEST,
+        |_| {},
+    );
+    let response = route(&service, id, &request).await;
+    assert_eq!(response.error(), Some(438));
+    let message = decoder
+        .decode(&response.bytes)
+        .unwrap()
+        .into_message()
+        .unwrap();
+    assert_eq!(message.get::<Nonce>().unwrap(), fresh);
+
+    // A nonce the session never held is still refused outright.
+    let request = signed_as(
+        &service,
+        &id,
+        "user",
+        "user",
+        Some("never issued"),
+        REFRESH_REQUEST,
+        |_| {},
+    );
+    assert_eq!(route(&service, id, &request).await.error(), Some(401));
+
     // Chrome and Firefox retry with the new nonce.
     let request = signed_as(
         &service,
@@ -338,6 +370,24 @@ async fn stale_nonce_gets_438_with_a_fresh_nonce() {
         |_| {},
     );
     assert_eq!(route(&service, id, &request).await.error(), None);
+
+    // Only the last replaced nonce is remembered: after a second rotation the first gets 401.
+    for step in [NONCE_LIFETIME / 2, NONCE_LIFETIME / 2 + 1] {
+        manager.refresh(&id, 3600);
+        manager.advance_clock(step);
+    }
+    for (nonce, error) in [(&fresh, 438), (&old, 401), (&fresh, 438)] {
+        let request = signed_as(
+            &service,
+            &id,
+            "user",
+            "user",
+            Some(nonce),
+            REFRESH_REQUEST,
+            |_| {},
+        );
+        assert_eq!(route(&service, id, &request).await.error(), Some(error));
+    }
 }
 
 #[tokio::test]

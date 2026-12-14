@@ -250,11 +250,14 @@ pub enum Session {
     New {
         nonce: String,
         nonce_expires: u64,
+        /// The nonce the last rotation replaced: requests sent before it still arrive after it.
+        previous_nonce: Option<String>,
         expires: u64,
     },
     Authenticated {
         nonce: String,
         nonce_expires: u64,
+        previous_nonce: Option<String>,
         /// Authentication information for the session.
         ///
         /// Digest data is data that summarises usernames and passwords by means of
@@ -299,21 +302,32 @@ fn session_nonce_status(session: &Session, nonce: &str, now: u64) -> NonceStatus
         Session::New {
             nonce: current,
             nonce_expires,
+            previous_nonce: previous,
             ..
         }
         | Session::Authenticated {
             nonce: current,
             nonce_expires,
+            previous_nonce: previous,
             ..
-        } => nonce_status(nonce, current, *nonce_expires, now),
+        } => nonce_status(nonce, current, previous.as_deref(), *nonce_expires, now),
     }
 }
 
-fn nonce_status(nonce: &str, current: &str, expires: u64, now: u64) -> NonceStatus {
+fn nonce_status(
+    nonce: &str,
+    current: &str,
+    previous: Option<&str>,
+    expires: u64,
+    now: u64,
+) -> NonceStatus {
     if expires <= now {
         NonceStatus::Stale
     } else if nonce == current {
         NonceStatus::Valid
+    } else if previous == Some(nonce) {
+        // libwebrtc survives a 438 here but not a 401.
+        NonceStatus::Stale
     } else {
         NonceStatus::Invalid
     }
@@ -502,6 +516,7 @@ where
                     // A random string of length 16.
                     nonce: generate_nonce(),
                     nonce_expires: self.timer.get() + NONCE_LIFETIME,
+                    previous_nonce: None,
                     // Current time stacks for DEFAULT_SESSION_LIFETIME seconds.
                     expires: self.timer.get() + DEFAULT_SESSION_LIFETIME,
                 });
@@ -632,6 +647,7 @@ where
                 password,
                 nonce: expected,
                 nonce_expires,
+                previous_nonce,
                 ..
             }) = registry.sessions.get(identifier)
                 && current == username
@@ -643,7 +659,13 @@ where
             {
                 return Some(CredentialLookup {
                     password: *password,
-                    nonce: nonce_status(nonce, expected, *nonce_expires, now),
+                    nonce: nonce_status(
+                        nonce,
+                        expected,
+                        previous_nonce.as_deref(),
+                        *nonce_expires,
+                        now,
+                    ),
                     cached: true,
                 });
             }
@@ -718,20 +740,22 @@ where
             _ => (),
         }
 
-        let (nonce, nonce_expires) = match lock.sessions.remove(identifier) {
+        let (nonce, nonce_expires, previous_nonce) = match lock.sessions.remove(identifier) {
             Some(
                 Session::New {
                     nonce,
                     nonce_expires,
+                    previous_nonce,
                     ..
                 }
                 | Session::Authenticated {
                     nonce,
                     nonce_expires,
+                    previous_nonce,
                     ..
                 },
-            ) => (nonce, nonce_expires),
-            None => (generate_nonce(), now + NONCE_LIFETIME),
+            ) => (nonce, nonce_expires, previous_nonce),
+            None => (generate_nonce(), now + NONCE_LIFETIME, None),
         };
 
         lock.sessions.insert(
@@ -746,6 +770,7 @@ where
                 password,
                 nonce,
                 nonce_expires,
+                previous_nonce,
             },
         );
 
@@ -774,11 +799,13 @@ where
             Session::New {
                 nonce,
                 nonce_expires,
+                previous_nonce,
                 ..
             }
             | Session::Authenticated {
                 nonce,
                 nonce_expires,
+                previous_nonce,
                 ..
             },
         ) = lock.sessions.get_mut(identifier)
@@ -787,7 +814,7 @@ where
         };
 
         if *nonce_expires <= now {
-            *nonce = generate_nonce();
+            *previous_nonce = Some(std::mem::replace(nonce, generate_nonce()));
             *nonce_expires = now + NONCE_LIFETIME;
         }
     }
