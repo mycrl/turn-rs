@@ -6,8 +6,8 @@ use tokio::sync::mpsc::{Receiver, Sender, channel, error::TrySendError};
 
 use crate::{server::buffer::Buffer, service::session::Identifier};
 
-/// Packets queued for one connection before further ones are dropped. With the maximum 64 KiB
-/// STUN frame this bounds one connection to about 2 MiB.
+/// Default packets queued for one connection before further ones are dropped. With the maximum
+/// 64 KiB STUN frame this bounds one connection to about 2 MiB.
 pub const QUEUE_SIZE: usize = 32;
 
 pub struct SwitchSender {
@@ -31,22 +31,33 @@ impl SwitchReceiver {
 
 /// Handles packet forwarding between transport protocols.
 #[derive(Clone)]
-pub struct Switch(Arc<RwLock<HashMap<Identifier, SwitchSender>>>);
+pub struct Switch {
+    routes: Arc<RwLock<HashMap<Identifier, SwitchSender>>>,
+    queue_size: usize,
+}
 
 impl Default for Switch {
     fn default() -> Self {
-        Self(Arc::new(RwLock::new(HashMap::with_capacity(1024))))
+        Self::new(QUEUE_SIZE)
     }
 }
 
 impl Switch {
+    /// A switch queueing up to `queue_size` packets per connection, at least 1.
+    pub fn new(queue_size: usize) -> Self {
+        Self {
+            routes: Arc::new(RwLock::new(HashMap::with_capacity(1024))),
+            queue_size: queue_size.max(1),
+        }
+    }
+
     /// Get the socket reader for the route.
     ///
     /// Each transport protocol is layered according to its own socket, and
     /// the data forwarded to this socket can be obtained by routing.
     pub fn get_receiver(&self, id: Identifier) -> SwitchReceiver {
-        let (sender, receiver) = channel(QUEUE_SIZE);
-        self.0.write().insert(id, SwitchSender { sender });
+        let (sender, receiver) = channel(self.queue_size);
+        self.routes.write().insert(id, SwitchSender { sender });
 
         SwitchReceiver { receiver }
     }
@@ -63,7 +74,7 @@ impl Switch {
         let mut is_destroy = false;
 
         {
-            if let Some(queue) = self.0.read().get(id) {
+            if let Some(queue) = self.routes.read().get(id) {
                 if let Err(e) = queue.sender.try_send(bytes) {
                     is_destroy = matches!(e, TrySendError::Closed(_));
 
@@ -87,7 +98,7 @@ impl Switch {
 
     /// delete socket.
     pub fn remove(&self, id: &Identifier) {
-        drop(self.0.write().remove(id))
+        drop(self.routes.write().remove(id))
     }
 }
 
@@ -161,5 +172,17 @@ mod tests {
         drop(switch.get_receiver(id(4)));
         switch.send(&id(4), Buffer::with_capacity(8));
         assert!(dropped("switch-no-receiver") - before >= 2);
+    }
+
+    // Overflowing here would break the exact drop count of the test above, so read the bound.
+    #[test]
+    fn queue_size_is_configurable_and_never_zero() {
+        for (asked, queued) in [(256, 256), (1, 1), (0, 1)] {
+            let switch = Switch::new(asked);
+            let _receiver = switch.get_receiver(id(5));
+
+            let routes = switch.routes.read();
+            assert_eq!(routes[&id(5)].sender.max_capacity(), queued, "{asked}");
+        }
     }
 }

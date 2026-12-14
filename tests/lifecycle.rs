@@ -491,6 +491,16 @@ fn max_lifetime_outside_600_to_3600_is_rejected() {
     }
 }
 
+#[test]
+fn relay_queue_size_outside_1_to_4096_is_rejected() {
+    for (size, valid) in [(0, false), (1, true), (4096, true), (4097, false)] {
+        let mut config = config();
+        config.server.relay_queue_size = size;
+
+        assert_eq!(config.validate().is_ok(), valid, "relay-queue-size {size}");
+    }
+}
+
 // A static password that is not in the form RFC 8265 gives (OpaqueString) authenticates with the
 // key from its raw bytes, as the browsers compute it, and with the key from the processed form.
 #[tokio::test]

@@ -12,6 +12,7 @@ pub mod bench {
 use anyhow::Result;
 use tokio::{sync::watch, task::JoinSet};
 
+pub(crate) use self::switch::QUEUE_SIZE;
 use self::switch::Switch;
 use crate::{
     Service,
@@ -33,7 +34,7 @@ pub async fn start_server_with(
     statistics: Statistics,
     reload: Option<watch::Receiver<u64>>,
 ) -> Result<()> {
-    let switch = Switch::default();
+    let switch = Switch::new(config.server.relay_queue_size);
 
     let mut servers = JoinSet::new();
 

@@ -58,6 +58,14 @@ max-unauthenticated-udp-sources = 0
 drain-timeout = 0
 #
 #
+# Packets queued for one connection's socket before further relayed ones
+# are dropped, from 1 to 4096 (counted as switch-queue-full in the
+# `dropped_packets` metric). Video above about 6 Mbps (1080p) can overflow
+# 32; each queued packet can hold up to 64 KiB of memory.
+#
+relay-queue-size = 32
+#
+#
 # turn server realm
 #
 # specify the domain where the server is located. for a single node,

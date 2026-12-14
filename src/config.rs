@@ -194,6 +194,16 @@ pub struct Server {
     ///
     #[serde(default)]
     pub drain_timeout: u32,
+    ///
+    /// Packets queued for one connection's socket before further relayed
+    /// ones are dropped, from 1 to 4096.
+    ///
+    /// Counted as `dropped_packets{reason="switch-queue-full"}`. A burst of
+    /// video above about 6 Mbps (1080p) can overflow the default; each
+    /// queued packet can hold up to 64 KiB of memory.
+    ///
+    #[serde(default = "Server::relay_queue_size")]
+    pub relay_queue_size: usize,
 }
 
 impl Server {
@@ -236,6 +246,10 @@ impl Server {
     fn max_lifetime() -> u32 {
         MAX_SESSION_LIFETIME as u32
     }
+
+    fn relay_queue_size() -> usize {
+        crate::server::QUEUE_SIZE
+    }
 }
 
 impl Default for Server {
@@ -251,6 +265,7 @@ impl Default for Server {
             max_lifetime: Self::max_lifetime(),
             max_unauthenticated_udp_sources: 0,
             drain_timeout: 0,
+            relay_queue_size: Self::relay_queue_size(),
         }
     }
 }
@@ -546,6 +561,11 @@ impl Config {
         if !(DEFAULT_SESSION_LIFETIME as u32..=MAX_SESSION_LIFETIME as u32).contains(&max_lifetime)
         {
             bail!("server.max-lifetime must be from 600 to 3600, got {max_lifetime}");
+        }
+
+        let relay_queue_size = self.server.relay_queue_size;
+        if !(1..=4096).contains(&relay_queue_size) {
+            bail!("server.relay-queue-size must be from 1 to 4096, got {relay_queue_size}");
         }
 
         Ok(())

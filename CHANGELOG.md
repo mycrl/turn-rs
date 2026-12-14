@@ -4,6 +4,10 @@ All notable changes to `turn-server`. The format follows [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Added
+
+- `server.relay-queue-size`: packets queued for one connection before relayed ones are dropped as `switch-queue-full`, 1 to 4096, default 32. 1080p video above about 6 Mbps overflowed the fixed 32 of 5.0.0-alpha.1, on UDP as well as TCP.
+
 ### Changed
 
 - BREAKING: both variants of the public `Session` enum gained a `previous_nonce` field; code that builds them or matches them without `..` has to add it.
