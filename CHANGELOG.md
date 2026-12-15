@@ -2,7 +2,9 @@
 
 All notable changes to `turn-server`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [5.0.0-alpha.2] - 2026-12-15
+
+Fixes from testing 5.0.0-alpha.1 with real WebRTC clients: libwebrtc calls no longer drop about an hour in, the relay queue can be sized for high-bitrate video, and the FINGERPRINT check is cheap again on x86_64.
 
 ### Added
 
