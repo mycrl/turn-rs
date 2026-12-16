@@ -40,6 +40,25 @@ impl<'a> Attribute<'a> for RawTransport {
     }
 }
 
+// REQUESTED-ADDRESS-FAMILY with any family byte, which the library's enum cannot encode.
+struct RawFamily;
+
+impl<'a> Attribute<'a> for RawFamily {
+    type Error = Error;
+    type Item = u8;
+
+    const TYPE: AttributeType = AttributeType::RequestedAddressFamily;
+
+    fn serialize<B: BufMut>(value: u8, bytes: &mut B, _: &'a [u8]) {
+        bytes.put_u8(value);
+        bytes.put_slice(&[0; 3]);
+    }
+
+    fn deserialize(bytes: &'a [u8], _: &'a [u8]) -> Result<u8, Error> {
+        bytes.first().copied().ok_or(Error::InvalidInput)
+    }
+}
+
 const REALM: &str = "test";
 const USER: &str = "user";
 const OTHER: &str = "other";
@@ -114,6 +133,7 @@ fn identifier_from(ip: [u8; 4], port: u16) -> Identifier {
 struct Params {
     transport: Option<u32>,
     family: Option<IpFamily>,
+    raw_family: Option<u8>,
     lifetime: Option<u32>,
     // Reuse this transaction ID, as a retransmission does.
     txid: Option<u8>,
@@ -211,6 +231,10 @@ impl<'a, T: ServiceHandler + Clone> Client<'a, T> {
                 message.append::<RequestedAddressFamily>(family);
             }
 
+            if let Some(family) = params.raw_family {
+                message.append::<RawFamily>(family);
+            }
+
             if let Some(channel) = params.channel {
                 message.append::<ChannelNumber>(channel);
             }
@@ -288,6 +312,18 @@ impl<'a, T: ServiceHandler + Clone> Client<'a, T> {
             Params {
                 transport,
                 family,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn allocate_raw_family(&mut self, family: u8) -> Reply {
+        self.send(
+            ALLOCATE_REQUEST,
+            Params {
+                transport: Some(UDP),
+                raw_family: Some(family),
                 ..Default::default()
             },
         )
@@ -452,6 +488,16 @@ fn max_lifetime_outside_600_to_3600_is_rejected() {
             valid,
             "max-lifetime {max_lifetime}"
         );
+    }
+}
+
+#[test]
+fn relay_queue_size_outside_1_to_4096_is_rejected() {
+    for (size, valid) in [(0, false), (1, true), (4096, true), (4097, false)] {
+        let mut config = config();
+        config.server.relay_queue_size = size;
+
+        assert_eq!(config.validate().is_ok(), valid, "relay-queue-size {size}");
     }
 }
 
@@ -1058,6 +1104,28 @@ async fn relay_between_families_uses_the_advertised_relayed_address() {
     let mut decoder = Decoder::default();
     let message = decoder.decode(&response).unwrap().into_message().unwrap();
     assert_eq!(message.get::<XorPeerAddress>(), Some(a_relayed));
+}
+
+// A family byte other than IPv4 or IPv6 names a family the server does not support (RFC 6156
+// §4.1.1); it must not be read as an absent attribute and answered with an IPv4 relay.
+#[tokio::test]
+async fn unknown_address_family_is_440() {
+    let service = service_with(config(), dual_stack(), PortRange::default()).await;
+
+    for (port, family) in [(9731, 0u8), (9732, 3), (9733, 255)] {
+        let id = identifier_on("127.0.0.1:3478", Transport::Udp, port);
+        let mut client = Client::login(&service, id).await;
+
+        let reply = client.allocate_raw_family(family).await;
+        assert_eq!(reply.method, ALLOCATE_ERROR, "family byte {family}");
+        assert_eq!(
+            reply.error,
+            Some(ErrorType::AddressFamilyNotSupported),
+            "family byte {family}"
+        );
+    }
+
+    assert_eq!(service.get_session_manager().allocated(), 0);
 }
 
 // A server with no IPv4 address has nothing to hand out for the IPv4 default, so it falls

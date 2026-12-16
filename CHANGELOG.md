@@ -2,6 +2,24 @@
 
 All notable changes to `turn-server`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.0.0-alpha.2] - 2026-12-15
+
+Fixes from testing 5.0.0-alpha.1 with real WebRTC clients: libwebrtc calls no longer drop about an hour in, the relay queue can be sized for high-bitrate video, and the FINGERPRINT check is cheap again on x86_64.
+
+### Added
+
+- `server.relay-queue-size`: packets queued for one connection before relayed ones are dropped as `switch-queue-full`, 1 to 4096, default 32. 1080p video above about 6 Mbps overflowed the fixed 32 of 5.0.0-alpha.1, on UDP as well as TCP.
+
+### Changed
+
+- BREAKING: both variants of the public `Session` enum gained a `previous_nonce` field; code that builds them or matches them without `..` has to add it.
+- `crc32fast` 1.5.0 → 1.5.6. On x86_64, 1.5.0 computed the CRC of any input under 128 bytes, which is nearly every STUN message, with a lookup table, so the FINGERPRINT check took about 50–100 ns; 1.5.6 uses PCLMULQDQ there, about 5–13 ns.
+
+### Fixed
+
+- An Allocate whose REQUESTED-ADDRESS-FAMILY is neither IPv4 nor IPv6 is answered with 440. It used to be read as absent and given an IPv4 relay.
+- A request that carries the nonce the last rotation replaced is answered with 438 and the current nonce, not 401 as in 5.0.0-alpha.1. libwebrtc sends CreatePermission and ChannelBind with one nonce and failed the call on the 401, about an hour in. Such a request now counts as `stale-nonce` in `auth_failures` and as 438 in `error_responses`, not as `invalid-nonce` and 401. Only the last replaced nonce is remembered, and a session the server removed meanwhile starts over without it; its allocation is gone by then anyway.
+
 ## [5.0.0-alpha.1] - 2026-12-13
 
 Brings the server in line with RFC 8489 (STUN) and RFC 8656 (TURN) and bounds the state an unauthenticated client can make it hold. Every behaviour that can cut off a client that works today is behind a setting that is off by default.
