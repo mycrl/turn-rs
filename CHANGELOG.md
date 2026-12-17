@@ -2,6 +2,14 @@
 
 All notable changes to `turn-server`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.0.0-alpha.3] - 2026-12-17
+
+Same code as 5.0.0-alpha.2, released again because the v5.0.0-alpha.2 GitHub release was published without its binaries.
+
+### Fixed
+
+- The release workflow creates the GitHub release as a draft and publishes it only after the binaries are attached; with immutable releases enabled, the old order published first and then failed to upload them.
+
 ## [5.0.0-alpha.2] - 2026-12-15
 
 Fixes from testing 5.0.0-alpha.1 with real WebRTC clients: libwebrtc calls no longer drop about an hour in, the relay queue can be sized for high-bitrate video, and the FINGERPRINT check is cheap again on x86_64.
