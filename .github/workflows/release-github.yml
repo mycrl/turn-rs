@@ -139,6 +139,12 @@ jobs:
               with:
                   tag_name: ${{ github.ref_name }}
                   name: ${{ github.ref_name }}
-                  draft: false
+                  draft: true
                   prerelease: false
                   files: artifacts/**/*
+            # Immutable releases reject uploads once published, so attach assets to a draft first.
+            - name: Publish release
+              run: gh release edit "$GITHUB_REF_NAME" --draft=false
+              env:
+                  GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+                  GH_REPO: "${{ github.repository }}"
